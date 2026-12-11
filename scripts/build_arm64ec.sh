@@ -7,7 +7,6 @@
 set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-WINE_SOURCE="${WINE_SOURCE:-$PROJECT_ROOT/temp/wine-src}"
 DEFAULT_BUILD_DIR="$PROJECT_ROOT/temp/wine-arm64ec"
 BUILD_DIR="${WINE_ARM64EC_BUILD_DIR:-$DEFAULT_BUILD_DIR}"
 FEX_SOURCE="${FEX_SOURCE:-$PROJECT_ROOT/temp/fex-src}"
@@ -27,9 +26,8 @@ if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
     echo "Run this script from a native arm64 shell on Apple Silicon macOS." >&2
     exit 1
 fi
-if [ "$WINE_SOURCE" = "$PROJECT_ROOT/temp/wine-src" ] &&
-    [ ! -e "$WINE_SOURCE" ] && [ ! -L "$WINE_SOURCE" ]; then
-    "$PROJECT_ROOT/scripts/prepare-wine-source.sh"
+if [ -z "${WINE_SOURCE:-}" ]; then
+    WINE_SOURCE="$("$PROJECT_ROOT/scripts/prepare-wine-source.sh" --for-build)"
 fi
 if [ ! -x "$WINE_SOURCE/configure" ]; then
     echo "Wine configure is missing at $WINE_SOURCE/configure. Set WINE_SOURCE to a prepared source tree." >&2

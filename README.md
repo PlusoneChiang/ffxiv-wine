@@ -23,7 +23,7 @@ A custom Wine runtime for FINAL FANTASY XIV on macOS. This repository manages pi
 
 Both targets require macOS, Xcode tools, and Nix. Set `CSC_NAME` to an available signing identity. ARM64EC also requires CMake, LLVM-MinGW with ARM64EC support, and a provisioning profile that matches the signing identity at `~/XTC_Wine_ARM64_Distribution.provisionprofile`. Place LLVM-MinGW in `temp/llvm-mingw/bin`, add its bin directory to `PATH`, or set `LLVM_MINGW_BIN`.
 
-Run the build commands from the repository root. The build scripts initialize the required source submodules and apply patches when the default prepared sources are missing.
+Run the build commands from the repository root. The build scripts initialize the required source submodules and prepare patched sources as needed.
 
 ### x86_64
 
@@ -45,7 +45,7 @@ The ARM64EC build also prepares the FEX source and initializes its nested submod
 
 Replace `v2026.12.11` with the version you want to package. Both targets write the release archive and its SHA-256 checksum to `Release/`.
 
-The build scripts prepare the patched source in `temp/wine-src` and, for ARM64EC, `temp/fex-src` when those directories are missing. To prepare sources in another location, pass a new output path to `prepare-wine-source.sh` or `prepare-fex-source.sh`, then set `WINE_SOURCE` or `FEX_SOURCE` when building.
+Both builds cache patched Wine sources under `temp/wine-sources/`. The cache key includes the pinned Wine commit and the contents and order of all Wine patches, so a patch change selects a fresh source tree. ARM64EC prepares `temp/fex-src` when that directory is missing. To use a custom source, pass a new output path to `prepare-wine-source.sh` or `prepare-fex-source.sh`, then set `WINE_SOURCE` or `FEX_SOURCE` when building.
 
 ## Licensing
 

@@ -9,7 +9,7 @@ PATCH_DIR="$ROOT/patches/wine"
 OUTPUT="${1:-$ROOT/temp/wine-src}"
 
 if [ "$#" -gt 1 ]; then
-    echo "Usage: $0 [output-directory]" >&2
+    echo "Usage: $0 [output-directory | --for-build]" >&2
     exit 1
 fi
 
@@ -19,7 +19,7 @@ if [ "$BASE" != 6a4bd25bb98dd0a840bef4a5ee8e8f4e07f3a987 ]; then
     exit 1
 fi
 if [ "$(git -C "$SOURCE" rev-parse --show-toplevel 2>/dev/null || true)" != "$SOURCE" ]; then
-    git -C "$ROOT" submodule update --init -- winehq
+    git -C "$ROOT" submodule update --init -- winehq >&2
 fi
 XOM_PATCHES=("$PATCH_DIR/xom-wine"/*.patch)
 XTC_PATCHES=("$PATCH_DIR/xtc-wine"/*.patch)
@@ -27,6 +27,23 @@ HADRON_PATCHES=("$PATCH_DIR/hadron-wine"/*.patch)
 if [ ! -f "${XOM_PATCHES[0]}" ] || [ ! -f "${XTC_PATCHES[0]}" ] || [ ! -f "${HADRON_PATCHES[0]}" ]; then
     echo "The XOM, XTC and Hadron Wine patch series are required." >&2
     exit 1
+fi
+PATCHES=("${XOM_PATCHES[@]}" "${XTC_PATCHES[@]}" "${HADRON_PATCHES[@]}")
+
+source_fingerprint() {
+    {
+        printf '%s\n' "$BASE"
+        shasum -a 256 "${PATCHES[@]}"
+    } | git -C "$ROOT" hash-object --stdin
+}
+
+if [ "${1:-}" = --for-build ]; then
+    FINGERPRINT="$(source_fingerprint)"
+    OUTPUT="$ROOT/temp/wine-sources/$FINGERPRINT"
+    if [ -f "$OUTPUT/.git/ffxiv-wine-ready" ]; then
+        printf '%s\n' "$OUTPUT"
+        exit 0
+    fi
 fi
 
 mkdir -p "$(dirname "$OUTPUT")"
@@ -38,6 +55,18 @@ trap 'rm -rf -- "$OUTPUT"' EXIT
 git clone --quiet --shared --no-checkout -- "$SOURCE" "$OUTPUT"
 git -C "$OUTPUT" checkout --quiet --detach "$BASE"
 git -C "$OUTPUT" -c user.name='ffxiv-wine' -c user.email='ffxiv-wine@localhost' \
-    am --quiet -- "${XOM_PATCHES[@]}" "${XTC_PATCHES[@]}" "${HADRON_PATCHES[@]}"
+    am --quiet -- "${PATCHES[@]}" >&2
+if [ "${1:-}" = --for-build ]; then
+    if [ "$FINGERPRINT" != "$(source_fingerprint)" ]; then
+        echo "Wine patches changed during source preparation. Run the build again." >&2
+        exit 1
+    fi
+    touch "$OUTPUT/.git/ffxiv-wine-ready"
+fi
 trap - EXIT
-printf 'Prepared WineHQ with XOM, XTC and Hadron patches in %s\n' "$OUTPUT"
+if [ "${1:-}" = --for-build ]; then
+    printf 'Prepared WineHQ with XOM, XTC and Hadron patches in %s\n' "$OUTPUT" >&2
+    printf '%s\n' "$OUTPUT"
+else
+    printf 'Prepared WineHQ with XOM, XTC and Hadron patches in %s\n' "$OUTPUT"
+fi

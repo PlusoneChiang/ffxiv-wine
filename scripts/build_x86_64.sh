@@ -5,7 +5,6 @@ set -eo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export WINE_DIR="${WINE_DIR:-$PROJECT_ROOT/wine/x86_64}"
-WINE_SOURCE="${WINE_SOURCE:-$PROJECT_ROOT/temp/wine-src}"
 SCRIPT_DIR="$PROJECT_ROOT/scripts"
 ENTITLEMENTS_PATH="$SCRIPT_DIR/entitlements.mac.plist"
 SIGNED_FLAG="$WINE_DIR/.signed"
@@ -46,9 +45,8 @@ if [ ! -x "$NIX_BUILD" ]; then
   echo "Nix is required to build x86_64 Wine." >&2
   exit 1
 fi
-if [ "$WINE_SOURCE" = "$PROJECT_ROOT/temp/wine-src" ] &&
-  [ ! -e "$WINE_SOURCE" ] && [ ! -L "$WINE_SOURCE" ]; then
-  "$PROJECT_ROOT/scripts/prepare-wine-source.sh"
+if [ -z "${WINE_SOURCE:-}" ]; then
+  WINE_SOURCE="$("$SCRIPT_DIR/prepare-wine-source.sh" --for-build)"
 fi
 if [ ! -x "$WINE_SOURCE/configure" ]; then
   echo "Wine configure is missing at $WINE_SOURCE/configure. Set WINE_SOURCE to a prepared source tree." >&2
