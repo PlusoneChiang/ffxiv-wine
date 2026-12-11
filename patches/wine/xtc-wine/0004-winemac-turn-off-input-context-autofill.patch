@@ -1,0 +1,32 @@
+From 42a108cc8059b193edbc2698fdb998ce97813b22 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Wed, 25 Nov 2026 03:26:33 -0500
+Subject: [PATCH] winemac: Turn off AutoFill for the input context.
+
+AppKit sets up AutoFill for a first responder with an input context,
+which starts a com.apple.SafariPlatformSupport.Helper process for each
+process that shows a window. Wine has no use for AutoFill, so register
+NSEnableTextInputContextBasedAutoFill as NO with the other defaults.
+Keys still reach the view through the input context.
+---
+ dlls/winemac.drv/cocoa_app.m | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index 9054348eb23..b520392758e 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -142,7 +142,12 @@ + (void) initialize
+             @{
+                 @"NSQuotedKeystrokeBinding" : @"",
+                     @"NSRepeatCountBinding" : @"",
+-                @"ApplePressAndHoldEnabled" : @NO
++                @"ApplePressAndHoldEnabled" : @NO,
++                /* AppKit sets up AutoFill for the content view's input
++                   context, which starts a
++                   com.apple.SafariPlatformSupport.Helper process for every
++                   process that shows a window. */
++                @"NSEnableTextInputContextBasedAutoFill" : @NO
+             };
+ 
+             [[NSUserDefaults standardUserDefaults] registerDefaults:defaults];
