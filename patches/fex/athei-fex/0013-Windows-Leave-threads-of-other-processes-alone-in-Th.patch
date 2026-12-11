@@ -1,0 +1,54 @@
+From d08f84fe7c3117d745714bcbdf3c6717ab7e995e Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Fri, 23 Oct 2026 10:59:52 +0800
+Subject: [PATCH 13/62] Windows: Leave threads of other processes alone in
+ ThreadTerm
+
+Wine calls the emulator's thread termination hook for every
+NtTerminateThread, also when the handle is a thread of another
+process. ThreadTerm and BTCpuThreadTerm then suspended that thread and
+waited for its context, to know it holds no FEX lock. For a thread that
+never ran, such as one created suspended in a process created suspended,
+that wait does not end: Wine's kernel32 process test, run as an x64
+program, hangs in TerminateThread on such a thread of its suspended
+child process.
+
+FEX has no state for a thread of another process in this one, so
+return before touching it.
+---
+ Source/Windows/ARM64EC/Module.cpp | 5 +++++
+ Source/Windows/WOW64/Module.cpp   | 5 +++++
+ 2 files changed, 10 insertions(+)
+
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 6a3f46271..2ddec64e8 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1499,6 +1499,11 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
+     return Err;
+   }
+ 
++  // A thread of another process has no state in this one to tear down.
++  if (reinterpret_cast<uint64_t>(Info.ClientId.UniqueProcess) != GetCurrentProcessId()) {
++    return STATUS_SUCCESS;
++  }
++
+   const auto ThreadTID = reinterpret_cast<uint64_t>(Info.ClientId.UniqueThread);
+   bool Self = ThreadTID == GetCurrentThreadId();
+   if (!Self) {
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index b58106ede..37407f02f 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -1055,6 +1055,11 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
+     return;
+   }
+ 
++  // A thread of another process has no state in this one to tear down.
++  if (reinterpret_cast<uint64_t>(Info.ClientId.UniqueProcess) != GetCurrentProcessId()) {
++    return;
++  }
++
+   LogMan::Msg::IFmt("Terminating {}", Info.ClientId.UniqueThread);
+   const auto ThreadTID = reinterpret_cast<uint64_t>(Info.ClientId.UniqueThread);
+   bool Self = ThreadTID == GetCurrentThreadId();

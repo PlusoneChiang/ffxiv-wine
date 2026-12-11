@@ -1,0 +1,333 @@
+From c0917d41732a46991d169bb763b09c8ba2bf9570 Mon Sep 17 00:00:00 2001
+From: Plusone Chiang <plusone@appx.com.tw>
+Date: Wed, 16 Sep 2026 16:49:27 +0800
+Subject: [PATCH 2/3] =?UTF-8?q?=E4=BF=AE=E6=AD=A3=20Wine=2011.17=20?=
+ =?UTF-8?q?=E5=BD=B1=E7=89=87=E6=92=AD=E6=94=BE?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+調整媒體緩衝區對齊與大小、影片樣本長度，以及 WMV 預取和暫停／恢復處理。
+
+(cherry picked from commit f301f3a7ef335f852a8fb41e66f8fa386a640425)
+---
+ dlls/quartz/memallocator.c         | 26 ++++----
+ dlls/quartz/tests/memallocator.c   | 31 ++++++++++
+ dlls/winegstreamer/quartz_parser.c |  2 +-
+ dlls/winegstreamer/wm_reader.c     |  6 +-
+ dlls/wmvcore/async_reader.c        | 95 ++++++++++++++++++++++++++----
+ 5 files changed, 132 insertions(+), 28 deletions(-)
+
+diff --git a/dlls/quartz/memallocator.c b/dlls/quartz/memallocator.c
+index ca786ab0046..b8ebe6a019e 100644
+--- a/dlls/quartz/memallocator.c
++++ b/dlls/quartz/memallocator.c
+@@ -832,31 +832,31 @@ static HRESULT StdMemAllocator_Alloc(IMemAllocator * iface)
+ {
+     StdMemAllocator *This = StdMemAllocator_from_IMemAllocator(iface);
+     StdMediaSample2 * pSample = NULL;
+-    SYSTEM_INFO si;
++    SIZE_T alignment = This->base.props.cbAlign;
++    SIZE_T stride, allocation_size;
++    BYTE *first_buffer;
+     LONG i;
+ 
+     assert(list_empty(&This->base.free_list));
+ 
+-    /* check alignment */
+-    GetSystemInfo(&si);
+-
+-    /* we do not allow a courser alignment than the OS page size */
+-    if ((si.dwPageSize % This->base.props.cbAlign) != 0)
+-        return VFW_E_BADALIGN;
+-
+-    /* FIXME: each sample has to have its buffer start on the right alignment.
+-     * We don't do this at the moment */
++    stride = This->base.props.cbBuffer + This->base.props.cbPrefix;
++    if (stride % alignment)
++        stride += alignment - stride % alignment;
++    allocation_size = stride * This->base.props.cBuffers + alignment - 1;
+ 
+     /* allocate memory */
+-    This->pMemory = VirtualAlloc(NULL, (This->base.props.cbBuffer + This->base.props.cbPrefix) * This->base.props.cBuffers, MEM_COMMIT, PAGE_READWRITE);
++    This->pMemory = VirtualAlloc(NULL, allocation_size, MEM_COMMIT, PAGE_READWRITE);
+ 
+     if (!This->pMemory)
+         return E_OUTOFMEMORY;
+ 
++    first_buffer = (BYTE *)This->pMemory + This->base.props.cbPrefix;
++    if ((ULONG_PTR)first_buffer % alignment)
++        first_buffer += alignment - (ULONG_PTR)first_buffer % alignment;
++
+     for (i = This->base.props.cBuffers - 1; i >= 0; i--)
+     {
+-        /* pbBuffer does not start at the base address, it starts at base + cbPrefix */
+-        BYTE * pbBuffer = (BYTE *)This->pMemory + i * (This->base.props.cbBuffer + This->base.props.cbPrefix) + This->base.props.cbPrefix;
++        BYTE *pbBuffer = first_buffer + i * stride;
+         
+         StdMediaSample2_Construct(pbBuffer, This->base.props.cbBuffer, iface, &pSample);
+ 
+diff --git a/dlls/quartz/tests/memallocator.c b/dlls/quartz/tests/memallocator.c
+index 5efd565c35a..46599cdd201 100644
+--- a/dlls/quartz/tests/memallocator.c
++++ b/dlls/quartz/tests/memallocator.c
+@@ -171,6 +171,36 @@ static void test_commit(void)
+     IMemAllocator_Release(allocator);
+ }
+ 
++static void test_alignment(void)
++{
++    ALLOCATOR_PROPERTIES req_props = {2, 529200, 12, 0}, ret_props;
++    IMemAllocator *allocator = create_allocator();
++    IMediaSample *samples[2];
++    BYTE *data;
++    HRESULT hr;
++    unsigned int i;
++
++    hr = IMemAllocator_SetProperties(allocator, &req_props, &ret_props);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    hr = IMemAllocator_Commit(allocator);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++
++    for (i = 0; i < ARRAY_SIZE(samples); ++i)
++    {
++        hr = IMemAllocator_GetBuffer(allocator, &samples[i], NULL, NULL, 0);
++        ok(hr == S_OK, "Got hr %#lx.\n", hr);
++        hr = IMediaSample_GetPointer(samples[i], &data);
++        ok(hr == S_OK, "Got hr %#lx.\n", hr);
++        ok(!((ULONG_PTR)data % req_props.cbAlign), "Buffer %u is not %ld-byte aligned.\n",
++                i, req_props.cbAlign);
++    }
++
++    for (i = 0; i < ARRAY_SIZE(samples); ++i)
++        IMediaSample_Release(samples[i]);
++    IMemAllocator_Decommit(allocator);
++    IMemAllocator_Release(allocator);
++}
++
+ static void test_sample_time(void)
+ {
+     ALLOCATOR_PROPERTIES req_props = {1, 65536, 1, 0}, ret_props;
+@@ -656,6 +686,7 @@ START_TEST(memallocator)
+ 
+     test_properties();
+     test_commit();
++    test_alignment();
+     test_sample_time();
+     test_media_time();
+     test_sample_properties();
+diff --git a/dlls/winegstreamer/quartz_parser.c b/dlls/winegstreamer/quartz_parser.c
+index 5cddd7bd254..867390b0d6d 100644
+--- a/dlls/winegstreamer/quartz_parser.c
++++ b/dlls/winegstreamer/quartz_parser.c
+@@ -579,7 +579,6 @@ static bool amt_from_wg_format_video(AM_MEDIA_TYPE *mt, const struct wg_format *
+         mt->bFixedSizeSamples = TRUE;
+     else
+         mt->bTemporalCompression = TRUE;
+-    mt->lSampleSize = 1;
+     mt->formattype = FORMAT_VideoInfo;
+     mt->cbFormat = sizeof(VIDEOINFOHEADER);
+     mt->pbFormat = (BYTE *)video_format;
+@@ -602,6 +601,7 @@ static bool amt_from_wg_format_video(AM_MEDIA_TYPE *mt, const struct wg_format *
+     video_format->bmiHeader.biBitCount = wg_video_format_get_depth(format->u.video.format);
+     video_format->bmiHeader.biCompression = wg_video_format_get_compression(format->u.video.format);
+     video_format->bmiHeader.biSizeImage = wg_format_get_max_size(format);
++    mt->lSampleSize = wm ? video_format->bmiHeader.biSizeImage : 1;
+ 
+     if (format->u.video.format == WG_VIDEO_FORMAT_RGB16)
+     {
+diff --git a/dlls/winegstreamer/wm_reader.c b/dlls/winegstreamer/wm_reader.c
+index 8fc5ff6f707..60ef462ec3a 100644
+--- a/dlls/winegstreamer/wm_reader.c
++++ b/dlls/winegstreamer/wm_reader.c
+@@ -288,8 +288,10 @@ static ULONG WINAPI buffer_Release(INSSBuffer *iface)
+ 
+ static HRESULT WINAPI buffer_GetLength(INSSBuffer *iface, DWORD *size)
+ {
+-    FIXME("iface %p, size %p, stub!\n", iface, size);
+-    return E_NOTIMPL;
++    struct buffer *buffer = impl_from_INSSBuffer(iface);
++
++    *size = buffer->size;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI buffer_SetLength(INSSBuffer *iface, DWORD size)
+diff --git a/dlls/wmvcore/async_reader.c b/dlls/wmvcore/async_reader.c
+index c41bd96cd6c..a6973f031fe 100644
+--- a/dlls/wmvcore/async_reader.c
++++ b/dlls/wmvcore/async_reader.c
+@@ -95,6 +95,7 @@ struct async_reader
+     CONDITION_VARIABLE callback_cv;
+ 
+     bool running;
++    bool paused;
+     struct list async_ops;
+ 
+     bool user_clock;
+@@ -249,6 +250,12 @@ static bool async_reader_wait_pts(struct async_reader *reader, QWORD pts)
+ 
+     TRACE("reader %p, pts %I64d.\n", reader, pts);
+ 
++    while (reader->running && reader->paused && list_empty(&reader->async_ops))
++        SleepConditionVariableCS(&reader->callback_cv, &reader->callback_cs, INFINITE);
++
++    if (!reader->running || !list_empty(&reader->async_ops))
++        return false;
++
+     if (reader->user_clock && pts > reader->user_time && callback_advanced)
+     {
+         QWORD user_time = reader->user_time;
+@@ -259,6 +266,12 @@ static bool async_reader_wait_pts(struct async_reader *reader, QWORD pts)
+ 
+     while (reader->running && list_empty(&reader->async_ops))
+     {
++        while (reader->running && reader->paused && list_empty(&reader->async_ops))
++            SleepConditionVariableCS(&reader->callback_cv, &reader->callback_cs, INFINITE);
++
++        if (!reader->running || !list_empty(&reader->async_ops))
++            break;
++
+         if (!(timeout = async_reader_get_wait_timeout(reader, pts)))
+             return true;
+         SleepConditionVariableCS(&reader->callback_cv, &reader->callback_cs, timeout);
+@@ -296,21 +309,37 @@ static void async_reader_deliver_sample(struct async_reader *reader, struct samp
+     INSSBuffer_Release(sample->buffer);
+ }
+ 
+-static void callback_thread_run(struct async_reader *reader)
++static void callback_thread_run(struct async_reader *reader, struct sample *prefetched_sample,
++        HRESULT prefetch_hr)
+ {
+     IWMReaderCallbackAdvanced *callback_advanced = reader->callback_advanced;
+     IWMReaderCallback *callback = reader->callback;
+     static const DWORD zero;
+     HRESULT hr = S_OK;
++    bool prefetched = !!prefetched_sample;
+ 
+     while (reader->running && list_empty(&reader->async_ops))
+     {
+         struct sample sample;
+ 
+-        LeaveCriticalSection(&reader->callback_cs);
+-        hr = IWMSyncReader2_GetNextSample(reader->reader, 0, &sample.buffer, &sample.pts,
+-                &sample.duration, &sample.flags, &sample.output, &sample.stream);
+-        EnterCriticalSection(&reader->callback_cs);
++        if (prefetched)
++        {
++            sample = *prefetched_sample;
++            prefetched = false;
++        }
++        else
++        {
++            if (prefetch_hr != S_OK)
++            {
++                hr = prefetch_hr;
++                break;
++            }
++
++            LeaveCriticalSection(&reader->callback_cs);
++            hr = IWMSyncReader2_GetNextSample(reader->reader, 0, &sample.buffer, &sample.pts,
++                    &sample.duration, &sample.flags, &sample.output, &sample.stream);
++            EnterCriticalSection(&reader->callback_cs);
++        }
+         if (hr != S_OK)
+             break;
+ 
+@@ -320,6 +349,9 @@ static void callback_thread_run(struct async_reader *reader)
+             INSSBuffer_Release(sample.buffer);
+     }
+ 
++    if (prefetched)
++        INSSBuffer_Release(prefetched_sample->buffer);
++
+     if (hr == NS_E_NO_MORE_SAMPLES)
+     {
+         BOOL user_clock = reader->user_clock;
+@@ -377,11 +409,23 @@ static DWORD WINAPI async_reader_callback_thread(void *arg)
+             {
+                 case ASYNC_OP_START:
+                 {
++                    struct sample sample, *prefetched_sample = NULL;
++                    HRESULT prefetch_hr = S_OK;
++
+                     reader->context = op->u.start.context;
++                    reader->paused = false;
+                     if (SUCCEEDED(hr))
+                         hr = IWMSyncReader2_SetRange(reader->reader, op->u.start.start, op->u.start.duration);
+                     if (SUCCEEDED(hr))
++                    {
++                        LeaveCriticalSection(&reader->callback_cs);
++                        prefetch_hr = IWMSyncReader2_GetNextSample(reader->reader, 0, &sample.buffer,
++                                &sample.pts, &sample.duration, &sample.flags, &sample.output, &sample.stream);
++                        EnterCriticalSection(&reader->callback_cs);
++                        if (prefetch_hr == S_OK)
++                            prefetched_sample = &sample;
+                         reader->clock_start = get_current_time(reader);
++                    }
+ 
+                     LeaveCriticalSection(&reader->callback_cs);
+                     IWMReaderCallback_OnStatus(reader->callback, WMT_STARTED, hr,
+@@ -389,11 +433,12 @@ static DWORD WINAPI async_reader_callback_thread(void *arg)
+                     EnterCriticalSection(&reader->callback_cs);
+ 
+                     if (SUCCEEDED(hr))
+-                        callback_thread_run(reader);
++                        callback_thread_run(reader, prefetched_sample, prefetch_hr);
+                     break;
+                 }
+ 
+                 case ASYNC_OP_STOP:
++                    reader->paused = false;
+                     LeaveCriticalSection(&reader->callback_cs);
+                     IWMReaderCallback_OnStatus(reader->callback, WMT_STOPPED, hr,
+                             WMT_TYPE_DWORD, (BYTE *)&zero, reader->context);
+@@ -726,16 +771,42 @@ static HRESULT WINAPI WMReader_Stop(IWMReader *iface)
+ 
+ static HRESULT WINAPI WMReader_Pause(IWMReader *iface)
+ {
+-    struct async_reader *This = impl_from_IWMReader(iface);
+-    FIXME("(%p)\n", This);
+-    return E_NOTIMPL;
++    struct async_reader *reader = impl_from_IWMReader(iface);
++
++    EnterCriticalSection(&reader->cs);
++    if (!reader->callback_thread)
++    {
++        LeaveCriticalSection(&reader->cs);
++        return E_UNEXPECTED;
++    }
++
++    EnterCriticalSection(&reader->callback_cs);
++    reader->paused = true;
++    LeaveCriticalSection(&reader->callback_cs);
++    WakeAllConditionVariable(&reader->callback_cv);
++    LeaveCriticalSection(&reader->cs);
++
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMReader_Resume(IWMReader *iface)
+ {
+-    struct async_reader *This = impl_from_IWMReader(iface);
+-    FIXME("(%p)\n", This);
+-    return E_NOTIMPL;
++    struct async_reader *reader = impl_from_IWMReader(iface);
++
++    EnterCriticalSection(&reader->cs);
++    if (!reader->callback_thread)
++    {
++        LeaveCriticalSection(&reader->cs);
++        return E_UNEXPECTED;
++    }
++
++    EnterCriticalSection(&reader->callback_cs);
++    reader->paused = false;
++    LeaveCriticalSection(&reader->callback_cs);
++    WakeAllConditionVariable(&reader->callback_cv);
++    LeaveCriticalSection(&reader->cs);
++
++    return S_OK;
+ }
+ 
+ static const IWMReaderVtbl WMReaderVtbl = {

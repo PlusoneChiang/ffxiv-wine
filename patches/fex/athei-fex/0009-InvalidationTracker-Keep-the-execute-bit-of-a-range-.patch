@@ -1,0 +1,58 @@
+From de5b49e2e54be8f6bf1970229f197e9e03f72b3a Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Thu, 22 Oct 2026 18:35:57 +0800
+Subject: [PATCH 09/62] InvalidationTracker: Keep the execute bit of a range
+ made executable
+
+With DEP disabled, a readable range counts as executable and is added to
+the DEP promoted intervals, so that FEX traps writes to it with
+PAGE_READONLY and gives it back as PAGE_READWRITE, the protections of
+memory that isn't executable. When the guest then made the range really
+executable, it stayed in that list, and FEX trapped and untrapped it
+without the execute bit that the guest asked for: VirtualQuery reported
+PAGE_READWRITE for a range the guest had made PAGE_EXECUTE_READWRITE. A
+change to an executable protection now removes the range from the DEP
+promoted intervals.
+
+Not changed: a range made executable and read-only after it was
+writable stays in the RWX intervals, so a guest write to it is still
+taken for SMC and succeeds, where Windows raises an access violation,
+and code in it is still compiled as writable code. While FEX traps
+writes to such a range, VirtualProtect returns PAGE_EXECUTE_READ as its
+old protection and VirtualQuery reports PAGE_EXECUTE_READ, so a guest
+that saves the protection, patches the code and restores the saved
+protection makes the range read-only by its own call. The owner of the
+range, a JIT or an unpacker, still writes to it afterwards and relies
+on the stale entry. The frontends get no notification for a query, so
+FEX can't report the guest's protection there, and dropping the entry
+on a change to read-only would turn those writes into crashes.
+---
+ Source/Windows/Common/InvalidationTracker.cpp | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 3275aa4a1..3e6823aa6 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -60,12 +60,19 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
+ 
+     if (EffectiveExec) {
+       XIntervals.Insert(ProtInterval);
++      // A range made executable and read-only stays in RWXIntervals, so a write to it is still taken for SMC and made
++      // writable. While FEX traps writes to a range, VirtualProtect and VirtualQuery report PAGE_EXECUTE_READ for it, so
++      // a guest that saved that protection and restores it after patching still expects the range to be writable.
+       if (EffectiveRWX) {
+         LogMan::Msg::DFmt("Add SMC interval: {:X} - {:X}", AlignedBase, AlignedBase + AlignedSize);
+         RWXIntervals.Insert(ProtInterval);
+       }
+-      if (DEPDisabled && !HasExec) {
+-        DEPPromotedIntervals.Insert(ProtInterval);
++      if (DEPDisabled) {
++        if (HasExec) {
++          DEPPromotedIntervals.Remove(ProtInterval);
++        } else {
++          DEPPromotedIntervals.Insert(ProtInterval);
++        }
+       }
+       return true;
+     } else if (XIntervals.Intersect(ProtInterval)) {

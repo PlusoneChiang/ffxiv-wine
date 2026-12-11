@@ -1,0 +1,28 @@
+From 63e46d3a9c9dfb4d23fbc94cb19614fee9012e07 Mon Sep 17 00:00:00 2001
+From: Ally Sommers <dropbear.sh@gmail.com>
+Date: Tue, 16 May 2023 02:20:55 -0700
+Subject: [PATCH 21/28] server: Introduce error when attempting to create a
+ SOCK_DGRAM AF_UNIX socket.
+
+(cherry picked from commit d500319db0204ea2092c4203c4a4666931bef596)
+---
+ server/sock.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/server/sock.c b/server/sock.c
+index 9e02b73b2fe..090046a4c51 100644
+--- a/server/sock.c
++++ b/server/sock.c
+@@ -1939,6 +1939,12 @@ static int init_socket( struct sock *sock, int family, int type, int protocol )
+         return -1;
+     }
+ 
++    if (unix_family == AF_UNIX && unix_type == SOCK_DGRAM)
++    {
++        set_win32_error(WSAEAFNOSUPPORT);
++        return -1;
++    }
++
+     sockfd = socket( unix_family, unix_type, unix_protocol );
+ #ifdef linux
+     if (sockfd == -1 && errno == EPERM && unix_type == SOCK_RAW

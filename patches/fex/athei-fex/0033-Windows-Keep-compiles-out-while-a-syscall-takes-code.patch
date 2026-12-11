@@ -1,0 +1,529 @@
+From 442dafc2c98b4a5112ef53068203f37b47038be9 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Sun, 1 Nov 2026 15:46:03 +0800
+Subject: [PATCH 33/62] Windows: Keep compiles out while a syscall takes code
+ away
+
+A compile holds the code invalidation mutex shared while the decoder
+reads guest code. When another thread decommitted such a page, the read
+faulted and the handler blocked on ThreadCreationMutex, which the
+notifying thread held from before its syscall while it waited for the
+code invalidation mutex after it. The fault handler inverts the lock
+order, so both threads stopped.
+
+Invalidating before the syscall would not help, as the page stays in
+the executable intervals and the next compile reads it the same way.
+
+For a free, protect or commit that takes code away, take the mutex
+after ThreadCreationMutex in the first notification and keep it until
+the intervals are updated in the second one. That waits for running
+compiles and keeps new ones out until the intervals are right.
+
+A syscall takes code away when the range is in the intervals or has a
+committed page that is executable, and for a protect or commit only
+when the new protection doesn't stay executable. The current protection
+has to be queried, as a compile adds a mapping to the intervals on a
+decoder miss without ThreadCreationMutex. A release, or a decommit
+without a size, covers its whole allocation, so the regions are walked
+to its end.
+
+A guard page counts as executable when its protection without the
+guard is. Any access, of another thread too, uses up the guard without
+a notification, after which a compile can read the page.
+
+Any other free leaves the mutex alone across its syscall and only takes
+it afterwards to invalidate, so a VirtualFree or large HeapFree of data
+doesn't keep the other threads from compiling while the syscall runs. A
+compile only reads its range once a protect or commit has made it
+executable, and those of this process wait for ThreadCreationMutex,
+which stays held across the syscall.
+
+An unmap stays as it was. It removes its intervals and invalidates
+before the syscall, and no compile can add the section back meanwhile.
+
+This also fixes a change from RWX to RW racing a first compile, whose
+own protect made the page read-only behind the guest's back.
+
+Items queued by another process don't do this: it doesn't wait for this
+process, so a page it takes away can still fault under a compile.
+---
+ Source/Windows/ARM64EC/Module.cpp             |  83 +++++++++-----
+ Source/Windows/Common/InvalidationTracker.cpp | 108 ++++++++++++++++--
+ Source/Windows/Common/InvalidationTracker.h   |  24 +++-
+ Source/Windows/WOW64/Module.cpp               |  78 ++++++++-----
+ 4 files changed, 224 insertions(+), 69 deletions(-)
+
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 106af4086..bd2cca338 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -150,6 +150,8 @@ struct ThreadCPUArea {
+ struct FrontendThreadData {
+   // Set while the thread processes the cross-process work, see ProcessCrossProcessWork
+   bool InCrossProcessWork {};
++  // Set from the first to the second notification around a syscall that takes code away, see NotifyAroundSyscall
++  bool HoldsCodeLock {};
+   bool InUntrackedRead {};
+   uint64_t UntrackedReadAddress {};
+   uint64_t UntrackedReadSize {};
+@@ -238,22 +240,36 @@ void ProcessCrossProcessWork() {
+   Data->InCrossProcessWork = PrevWork;
+ }
+ 
+-// Handles a notification of a pair around a syscall, with Work done in the second one (After), see ProcessCrossProcessWork
+-template<typename Func>
+-void NotifyAroundSyscall(BOOL After, Func&& Work) {
++// Handles a notification of a pair around a syscall, with Work done in the second one (After), see ProcessCrossProcessWork.
++// If TakesCodeAway returns true, which it does with ThreadCreationMutex held, the code invalidation mutex is held from the
++// first notification to the end of Work, which gets true for that, see InvalidationTracker::ProtectTakesCodeAway. Wine
++// doesn't call these hooks for FEX's own syscalls, as a compile runs in the syscall callback state, so no compile is
++// waited for by the thread running it, and a suspend or termination of the thread waits for the end of the second one.
++// That is not done for queued items: the other process doesn't wait for this one, so it can't be held off by a lock here.
++template<typename TakesCodeAwayFunc, typename WorkFunc>
++void NotifyAroundSyscall(BOOL After, TakesCodeAwayFunc&& TakesCodeAway, WorkFunc&& Work) {
+   auto* Thread = GetCPUArea().ThreadState();
+-  if (Thread->FrontendPtr && GetFrontendThreadData(Thread)->InCrossProcessWork) {
++  auto* Data = Thread->FrontendPtr ? GetFrontendThreadData(Thread) : nullptr;
++  if (Data && Data->InCrossProcessWork) {
+     if (After) {
+       std::scoped_lock Lock(ThreadCreationMutex);
+-      Work();
++      Work(false);
+     }
+     return;
+   }
+ 
+   if (!After) {
+     ThreadCreationMutex.lock();
++    if (Data && TakesCodeAway()) {
++      CTX->GetCodeInvalidationMutex().lock();
++      Data->HoldsCodeLock = true;
++    }
+   } else {
+-    Work();
++    const bool CodeLockHeld = Data && std::exchange(Data->HoldsCodeLock, false);
++    Work(CodeLockHeld);
++    if (CodeLockHeld) {
++      CTX->GetCodeInvalidationMutex().unlock();
++    }
+     ThreadCreationMutex.unlock();
+   }
+ }
+@@ -1279,19 +1295,22 @@ void NotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL
+     return;
+   }
+ 
+-  NotifyAroundSyscall(After, [&] {
+-    // MEM_RESET(_UNDO) ignores the passed permissions.
+-    // MEM_RESERVE doesn't actually allow anything to use the memory.
+-    const bool WasSuccess = Status == STATUS_SUCCESS;
+-    const bool IsNotReset = (Type & (MEM_RESET | MEM_RESET_UNDO)) == 0;
+-    // (Type & MEM_COMMIT) = Need to track
+-    // (Type & (MEM_COMMIT | MEM_RESERVE)) = Need to track
+-    // (TYPE & MEM_RESERVE) = No need to track
+-    const bool IsNotReserveWithoutCommit = (Type & (MEM_COMMIT | MEM_RESERVE)) != MEM_RESERVE;
+-    if (WasSuccess && IsNotReset && IsNotReserveWithoutCommit) {
+-      InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Prot);
+-    }
+-  });
++  NotifyAroundSyscall(
++    After,
++    [&] { return InvalidationTracker->AllocTakesCodeAway(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Type, Prot); },
++    [&](bool CodeLockHeld) {
++      // MEM_RESET(_UNDO) ignores the passed permissions.
++      // MEM_RESERVE doesn't actually allow anything to use the memory.
++      const bool WasSuccess = Status == STATUS_SUCCESS;
++      const bool IsNotReset = (Type & (MEM_RESET | MEM_RESET_UNDO)) == 0;
++      // (Type & MEM_COMMIT) = Need to track
++      // (Type & (MEM_COMMIT | MEM_RESERVE)) = Need to track
++      // (TYPE & MEM_RESERVE) = No need to track
++      const bool IsNotReserveWithoutCommit = (Type & (MEM_COMMIT | MEM_RESERVE)) != MEM_RESERVE;
++      if (WasSuccess && IsNotReset && IsNotReserveWithoutCommit) {
++        InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Prot, CodeLockHeld);
++      }
++    });
+ }
+ 
+ void NotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, NTSTATUS Status) {
+@@ -1299,11 +1318,13 @@ void NotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, NT
+     return;
+   }
+ 
+-  NotifyAroundSyscall(After, [&] {
+-    if (!Status) {
+-      InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), true);
+-    }
+-  });
++  NotifyAroundSyscall(
++    After, [&] { return InvalidationTracker->FreeTakesCodeAway(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size)); },
++    [&](bool CodeLockHeld) {
++      if (!Status) {
++        InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), true, CodeLockHeld);
++      }
++    });
+ }
+ 
+ void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After, NTSTATUS Status) {
+@@ -1311,11 +1332,15 @@ void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After,
+     return;
+   }
+ 
+-  NotifyAroundSyscall(After, [&] {
+-    if (!Status) {
+-      InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt);
+-    }
+-  });
++  NotifyAroundSyscall(
++    After,
++    [&] { return InvalidationTracker->ProtectTakesCodeAway(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt); },
++    [&](bool CodeLockHeld) {
++      if (!Status) {
++        InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt,
++                                                                CodeLockHeld);
++      }
++    });
+ }
+ 
+ NTSTATUS NotifyMapViewOfSection(void* Unk1, void* Address, void* Unk2, SIZE_T Size, ULONG AllocType, ULONG Prot) {
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 628d7f95f..d1ec45aec 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -45,6 +45,10 @@ static bool ProtIsWritable(ULONG Prot) {
+   return (Prot & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+ }
+ 
++bool InvalidationTracker::ProtIsEffectivelyExecutable(ULONG Prot) const {
++  return ProtHasExec(Prot) || (DEPDisabled && ProtIsReadable(Prot));
++}
++
+ void InvalidationTracker::AddExecutableInterval(FEXCore::IntervalList<uint64_t>::Interval ProtInterval, ULONG Prot) {
+   XIntervals.Insert(ProtInterval);
+   // A range made executable and read-only stays in RWXIntervals, so a write to it is still taken for SMC and made
+@@ -63,7 +67,7 @@ void InvalidationTracker::AddExecutableInterval(FEXCore::IntervalList<uint64_t>:
+   }
+ }
+ 
+-void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, uint64_t Size, ULONG Prot) {
++void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, uint64_t Size, ULONG Prot, bool CodeLockHeld) {
+   const auto AlignedBase = Address & FEXCore::Utils::FEX_PAGE_MASK;
+   const auto AlignedSize = (Address - AlignedBase + Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
+ 
+@@ -72,9 +76,7 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
+ 
+     FEXCore::IntervalList<uint64_t>::Interval ProtInterval {AlignedBase, AlignedBase + AlignedSize};
+ 
+-    const bool EffectiveExec = ProtHasExec(Prot) || (DEPDisabled && ProtIsReadable(Prot));
+-
+-    if (EffectiveExec) {
++    if (ProtIsEffectivelyExecutable(Prot)) {
+       AddExecutableInterval(ProtInterval, Prot);
+       return true;
+     } else if (XIntervals.Intersect(ProtInterval)) {
+@@ -91,8 +93,87 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
+ 
+   if (NeedsInvalidate) {
+     // IntervalsLock cannot be held during invalidation
+-    InvalidateIntervalInternal(AlignedBase, AlignedSize);
++    InvalidateIntervalInternal(AlignedBase, AlignedSize, CodeLockHeld);
++  }
++}
++
++bool InvalidationTracker::ProtectTakesCodeAway(uint64_t Address, uint64_t Size, ULONG Prot) {
++  const auto AlignedBase = Address & FEXCore::Utils::FEX_PAGE_MASK;
++  const auto AlignedEnd = (Address + Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
++  if (AlignedEnd <= AlignedBase) {
++    return false;
++  }
++
++  std::shared_lock Lock(IntervalsLock);
++  if (!(Prot & PAGE_GUARD) && ProtIsEffectivelyExecutable(Prot)) {
++    return false;
++  }
++  if (XIntervals.Intersect({AlignedBase, AlignedEnd})) {
++    return true;
++  }
++
++  // A page that isn't in the intervals can be there any moment: TrackExecutableMapping adds it in a compile, without
++  // ThreadCreationMutex. So this asks for what such a compile would see, or would see once any access, of another thread
++  // too, used up the guard of the page, which takes no notification.
++  uint64_t Base = AlignedBase;
++  while (Base < AlignedEnd) {
++    MEMORY_BASIC_INFORMATION Info;
++    if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Base), MemoryBasicInformation, &Info, sizeof(Info), nullptr)) {
++      break;
++    }
++    if (Info.State == MEM_COMMIT && ProtIsEffectivelyExecutable(Info.Protect & ~PAGE_GUARD)) {
++      return true;
++    }
++    Base = reinterpret_cast<uint64_t>(Info.BaseAddress) + Info.RegionSize;
++  }
++  return false;
++}
++
++bool InvalidationTracker::AllocTakesCodeAway(uint64_t Address, uint64_t Size, ULONG Type, ULONG Prot) {
++  // A reservation can only succeed on free memory, and MEM_RESET(_UNDO) leaves the protection alone.
++  return Address && (Type & MEM_COMMIT) && !(Type & (MEM_RESERVE | MEM_RESET | MEM_RESET_UNDO)) && ProtectTakesCodeAway(Address, Size, Prot);
++}
++
++bool InvalidationTracker::FreeTakesCodeAway(uint64_t Address, uint64_t Size) {
++  const auto AlignedBase = Address & FEXCore::Utils::FEX_PAGE_MASK;
++  const auto AlignedEnd = (Address + Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
++  if (!AlignedBase || (Size && AlignedEnd <= AlignedBase)) {
++    return true;
++  }
++
++  if (Size && OverlapsExecutableInterval(AlignedBase, AlignedEnd - AlignedBase)) {
++    return true;
++  }
++
++  // Without a size, a release or decommit covers the whole allocation from its base, which ends where the regions of
++  // another allocation or free memory start. As for a protect, a page that is executable, or will be once its guard is
++  // used up, can enter the intervals in a compile any moment, see ProtectTakesCodeAway. IntervalsLock isn't held across
++  // the walk, so a compile that misses the intervals doesn't wait for it in QueryExecutableRange. A page that compile
++  // adds is one the walk counts as executable. Apart from a guard being used up, only a protect, commit or DEP change
++  // makes a page of an allocation executable, as no view can be mapped into one, and those of this process wait for
++  // ThreadCreationMutex, which the caller holds. That also keeps DEPDisabled as it is.
++  uint64_t Base = AlignedBase;
++  void* AllocationBase {};
++  while (!Size || Base < AlignedEnd) {
++    MEMORY_BASIC_INFORMATION Info;
++    if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Base), MemoryBasicInformation, &Info, sizeof(Info), nullptr)) {
++      break;
++    }
++    if (!Size) {
++      if (Base == AlignedBase) {
++        AllocationBase = Info.AllocationBase;
++      }
++      if (Info.State == MEM_FREE || Info.AllocationBase != AllocationBase) {
++        break;
++      }
++    }
++    if (Info.State == MEM_COMMIT && ProtIsEffectivelyExecutable(Info.Protect & ~PAGE_GUARD)) {
++      return true;
++    }
++    Base = reinterpret_cast<uint64_t>(Info.BaseAddress) + Info.RegionSize;
+   }
++
++  return !Size && Base > AlignedBase && OverlapsExecutableInterval(AlignedBase, Base - AlignedBase);
+ }
+ 
+ void InvalidationTracker::HandleProcessExecuteFlagsChange(ULONG Flags) {
+@@ -230,7 +311,7 @@ void InvalidationTracker::FinishSectionUnmap() {
+   }
+ }
+ 
+-void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t Size, bool Free) {
++void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t Size, bool Free, bool CodeLockHeld) {
+   if (!Address) {
+     // Match the Windows behaviour when passed a NULL base address.
+     Size = std::numeric_limits<uint64_t>::max();
+@@ -246,7 +327,7 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
+     RWXIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+   }
+ 
+-  InvalidateIntervalInternal(AlignedBase, AlignedSize);
++  InvalidateIntervalInternal(AlignedBase, AlignedSize, CodeLockHeld);
+ }
+ 
+ bool InvalidationTracker::OverlapsExecutableInterval(uint64_t Address, uint64_t Size) {
+@@ -369,8 +450,10 @@ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint
+   // compiles to a block that raises the fault, which stays cached, while a branch target there is asked about again by
+   // each compile that reaches it. The lock is held across the query, so a change of protection or a release that
+   // notifies after its syscall can't be overwritten by what the query saw before it. ThreadCreationMutex can't be taken
+-  // for that: a compile holds the code invalidation mutex here, which the notifications take with ThreadCreationMutex
+-  // held.
++  // for that. The locks go in the order ThreadCreationMutex, code invalidation mutex, IntervalsLock, and a compile holds
++  // the code invalidation mutex here. A free, protect or commit that takes code away holds that mutex from before its
++  // syscall on, see ProtectTakesCodeAway, so no compile gets here during one. An unmap doesn't, as UnmappingSection
++  // already keeps what a compile finds here out of the intervals, see TrackExecutableMapping.
+   std::unique_lock Lock(IntervalsLock);
+   if (!XIntervals.Query(Address).Enclosed && !TrackExecutableMapping(Address)) {
+     return {};
+@@ -451,7 +534,12 @@ ULONG InvalidationTracker::GetUntrapProt(uint64_t Address) const {
+   return PAGE_EXECUTE_READWRITE;
+ }
+ 
+-void InvalidationTracker::InvalidateIntervalInternal(uint64_t Address, uint64_t Size) {
++void InvalidationTracker::InvalidateIntervalInternal(uint64_t Address, uint64_t Size, bool CodeLockHeld) {
++  if (CodeLockHeld) {
++    InvalidateIntervalInternalLocked(Address, Size);
++    return;
++  }
++
+   std::scoped_lock CodeLock(CTX.GetCodeInvalidationMutex());
+   InvalidateIntervalInternalLocked(Address, Size);
+ }
+diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
+index e64377544..e857b4a94 100644
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -25,7 +25,8 @@ namespace FEX::Windows {
+ class InvalidationTracker {
+ public:
+   InvalidationTracker(FEXCore::Context::Context& CTX, const std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*>& Threads);
+-  void HandleMemoryProtectionNotification(uint64_t Address, uint64_t Size, ULONG Prot);
++  // CodeLockHeld is true when the caller holds the code invalidation mutex, see ProtectTakesCodeAway
++  void HandleMemoryProtectionNotification(uint64_t Address, uint64_t Size, ULONG Prot, bool CodeLockHeld = false);
+   void HandleProcessExecuteFlagsChange(ULONG Flags);
+   void HandleImageMap(std::string_view Name, uint64_t Address);
+   struct InvalidateContainingSectionResult {
+@@ -36,7 +37,23 @@ public:
+   // Called after the syscall of every unmap of this process, with ThreadCreationMutex held since the call of
+   // InvalidateContainingSection before it. Ends the range that call kept out of the intervals, if it found a section.
+   void FinishSectionUnmap();
+-  void InvalidateAlignedInterval(uint64_t Address, uint64_t Size, bool Free);
++  void InvalidateAlignedInterval(uint64_t Address, uint64_t Size, bool Free, bool CodeLockHeld = false);
++
++  // Whether a syscall giving the range the protection Prot takes code away, in which case the caller must hold the code
++  // invalidation mutex from before the syscall until its intervals are updated after it. A compile reading a page that
++  // goes away faults with that mutex held shared, in the middle of the decoder, and the intervals can't protect it: they
++  // say what was executable when the compile asked. A compile running after the syscall but before the intervals are
++  // updated would also protect a page that just became writable, see ProtectRWXIntervalsInternal. Called with
++  // ThreadCreationMutex held, before the syscall, so with the arguments the syscall got, not the range it will use.
++  bool ProtectTakesCodeAway(uint64_t Address, uint64_t Size, ULONG Prot);
++  // The same for an allocation syscall: a commit over existing memory sets the protection like a protect does
++  bool AllocTakesCodeAway(uint64_t Address, uint64_t Size, ULONG Type, ULONG Prot);
++  // The same for a free syscall, which takes code away where the range, or the allocation for a size of 0, is in the
++  // intervals or has a committed page that is executable, or will be once its guard is used up. Otherwise a compile only
++  // reads the range once a protect or commit has made it executable, and those of this process wait for
++  // ThreadCreationMutex, which stays held across the syscall. Those of another process don't, as for a protect.
++  bool FreeTakesCodeAway(uint64_t Address, uint64_t Size);
++
+   // Code is only compiled from executable intervals and is invalidated when its interval stops being executable, so a
+   // write to memory this returns false for can't affect any code.
+   bool OverlapsExecutableInterval(uint64_t Address, uint64_t Size);
+@@ -56,10 +73,11 @@ private:
+   void AddExecutableInterval(FEXCore::IntervalList<uint64_t>::Interval ProtInterval, ULONG Prot);
+   bool TrackExecutableMapping(uint64_t Address);
+   FEXCore::HLE::ExecutableRangeInfo QueryExecutableRangeLocked(uint64_t Address);
++  bool ProtIsEffectivelyExecutable(ULONG Prot) const;
+ 
+   void DetectMonoBackpatcherBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC);
+   void DisableSMCDetection();
+-  void InvalidateIntervalInternal(uint64_t Address, uint64_t Size);
++  void InvalidateIntervalInternal(uint64_t Address, uint64_t Size, bool CodeLockHeld = false);
+   // NOTE: This assumed CodeInvalidationMutex is locked by the caller
+   void InvalidateIntervalInternalLocked(uint64_t Address, uint64_t Size);
+ 
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 3a06b2ce7..e85f998f0 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -124,6 +124,8 @@ struct FrontendThreadData {
+   bool InCrossProcessWork {};
+   // Set from the first to the second notification around a syscall when the first one entered the syscall callback state
+   bool NotifyEnteredSyscallCallback {};
++  // Set from the first to the second notification around a syscall that takes code away, see NotifyAroundSyscall
++  bool HoldsCodeLock {};
+   CHPE_V2_CPU_AREA_INFO CpuArea {};
+   // The guest's FPCR rounding mode and flush to zero when the thread last left the JIT, with the x87 control word and
+   // MXCSR at that time, see Context::RestoreGuestFPCR.
+@@ -330,13 +332,18 @@ void ProcessCrossProcessWork() {
+ 
+ // Handles a notification of a pair around a syscall, with Work done in the second one (After), see ProcessCrossProcessWork.
+ // Around a syscall of this process, the thread stays in the syscall callback state from the first to the second.
+-template<typename Func>
+-void NotifyAroundSyscall(BOOL After, Func&& Work) {
++// If TakesCodeAway returns true, which it does with ThreadCreationMutex held, the code invalidation mutex is held from the
++// first notification to the end of Work, which gets true for that, see InvalidationTracker::ProtectTakesCodeAway. wow64
++// only calls these hooks from its syscall thunks and FEX calls ntdll directly, so no compile is waited for by the thread
++// running it, and a suspend or termination of the thread waits for the end of the second one. That is not done for queued
++// items: the other process doesn't wait for this one, so it can't be held off by a lock here.
++template<typename TakesCodeAwayFunc, typename WorkFunc>
++void NotifyAroundSyscall(BOOL After, TakesCodeAwayFunc&& TakesCodeAway, WorkFunc&& Work) {
+   auto* Data = GetCurrentFrontendThreadData();
+   if (Data && Data->InCrossProcessWork) {
+     if (After) {
+       std::scoped_lock Lock(ThreadCreationMutex);
+-      Work();
++      Work(false);
+     }
+     return;
+   }
+@@ -346,8 +353,16 @@ void NotifyAroundSyscall(BOOL After, Func&& Work) {
+       Data->NotifyEnteredSyscallCallback = EnterSyscallCallback();
+     }
+     ThreadCreationMutex.lock();
++    if (Data && TakesCodeAway()) {
++      CTX->GetCodeInvalidationMutex().lock();
++      Data->HoldsCodeLock = true;
++    }
+   } else {
+-    Work();
++    const bool CodeLockHeld = Data && std::exchange(Data->HoldsCodeLock, false);
++    Work(CodeLockHeld);
++    if (CodeLockHeld) {
++      CTX->GetCodeInvalidationMutex().unlock();
++    }
+     ThreadCreationMutex.unlock();
+     if (Data) {
+       LeaveSyscallCallback(std::exchange(Data->NotifyEnteredSyscallCallback, false));
+@@ -1416,35 +1431,44 @@ void BTCpuNotifyMemoryDirty(void* Address, SIZE_T Size) {
+ }
+ 
+ void BTCpuNotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL After, ULONG Status) {
+-  NotifyAroundSyscall(After, [&] {
+-    // MEM_RESET(_UNDO) ignores the passed permissions.
+-    // MEM_RESERVE doesn't actually allow anything to use the memory.
+-    const bool WasSuccess = Status == STATUS_SUCCESS;
+-    const bool IsNotReset = (Type & (MEM_RESET | MEM_RESET_UNDO)) == 0;
+-    // (Type & MEM_COMMIT) = Need to track
+-    // (Type & (MEM_COMMIT | MEM_RESERVE)) = Need to track
+-    // (TYPE & MEM_RESERVE) = No need to track
+-    const bool IsNotReserveWithoutCommit = (Type & (MEM_COMMIT | MEM_RESERVE)) != MEM_RESERVE;
+-    if (WasSuccess && IsNotReset && IsNotReserveWithoutCommit) {
+-      InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Prot);
+-    }
+-  });
++  NotifyAroundSyscall(
++    After,
++    [&] { return InvalidationTracker->AllocTakesCodeAway(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Type, Prot); },
++    [&](bool CodeLockHeld) {
++      // MEM_RESET(_UNDO) ignores the passed permissions.
++      // MEM_RESERVE doesn't actually allow anything to use the memory.
++      const bool WasSuccess = Status == STATUS_SUCCESS;
++      const bool IsNotReset = (Type & (MEM_RESET | MEM_RESET_UNDO)) == 0;
++      // (Type & MEM_COMMIT) = Need to track
++      // (Type & (MEM_COMMIT | MEM_RESERVE)) = Need to track
++      // (TYPE & MEM_RESERVE) = No need to track
++      const bool IsNotReserveWithoutCommit = (Type & (MEM_COMMIT | MEM_RESERVE)) != MEM_RESERVE;
++      if (WasSuccess && IsNotReset && IsNotReserveWithoutCommit) {
++        InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Prot, CodeLockHeld);
++      }
++    });
+ }
+ 
+ void BTCpuNotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After, ULONG Status) {
+-  NotifyAroundSyscall(After, [&] {
+-    if (!Status) {
+-      InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt);
+-    }
+-  });
++  NotifyAroundSyscall(
++    After,
++    [&] { return InvalidationTracker->ProtectTakesCodeAway(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt); },
++    [&](bool CodeLockHeld) {
++      if (!Status) {
++        InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt,
++                                                                CodeLockHeld);
++      }
++    });
+ }
+ 
+ void BTCpuNotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, ULONG Status) {
+-  NotifyAroundSyscall(After, [&] {
+-    if (!Status) {
+-      InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), true);
+-    }
+-  });
++  NotifyAroundSyscall(
++    After, [&] { return InvalidationTracker->FreeTakesCodeAway(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size)); },
++    [&](bool CodeLockHeld) {
++      if (!Status) {
++        InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), true, CodeLockHeld);
++      }
++    });
+ }
+ 
+ NTSTATUS BTCpuNotifyMapViewOfSection(void* Unk1, void* Address, void* Unk2, SIZE_T Size, ULONG AllocType, ULONG Prot) {

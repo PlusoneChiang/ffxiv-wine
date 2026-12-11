@@ -1,0 +1,23 @@
+From ff4ae9183ae6d17c50530f9c60b36dfc10254dfc Mon Sep 17 00:00:00 2001
+From: Marc-Aurel Zent <mzent@codeweavers.com>
+Date: Tue, 21 Apr 2026 12:48:32 +0200
+Subject: [PATCH 07/28] ntdll: Increase number of futex queues to 1024.
+
+(cherry picked from commit df9d6a823875eeb7ce23b7a60e05b5bb47a8548d)
+---
+ dlls/ntdll/sync.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
+index 7e6a06e2108..0fb0f1c981f 100644
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -832,7 +832,7 @@ struct futex_queue
+     LONG lock;
+ };
+ 
+-static struct futex_queue futex_queues[256];
++static struct futex_queue futex_queues[1024];
+ 
+ static struct futex_queue *get_futex_queue( const void *addr )
+ {

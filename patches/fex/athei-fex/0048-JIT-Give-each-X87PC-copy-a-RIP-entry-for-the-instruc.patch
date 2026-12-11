@@ -1,0 +1,49 @@
+From fdf3c29c80189568e9c89b56738d9fb8ed8d515c Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Sun, 15 Nov 2026 02:13:28 +0400
+Subject: [PATCH 48/62] JIT: Give each X87PC copy a RIP entry for the
+ instruction it starts in
+
+A block with X87PC ops is emitted in up to three copies, and the RIP
+entries of the host code only start again at the first GuestOpcode of
+each copy. A block can start in the middle of a guest instruction, as
+after the ValidateCode of FEX_SMCCHECKS=full, so up to that GuestOpcode
+the code of the Precision24 and Precision24Wide copies mapped to the last
+instruction of the copy before. A fault there reported the RIP of the
+next instruction, and a handler that skipped the faulting instruction
+skipped that one instead.
+
+Each copy after the first now starts with a RIP entry for the
+instruction the block starts in. That is one or two more entries in the
+tail of a block with X87PC ops, and no code.
+---
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 3968c2560..8be04a82b 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -1065,6 +1065,12 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+       X87PCBlockID = BlockIROp->ID;
+     }
+ 
++    // The guest instruction the block starts in, which is not the last one of
++    // the copy before for the code of a copy up to its first GuestOpcode. A
++    // block starts in the middle of an instruction after the ValidateCode of
++    // full SMC checks, for one.
++    const bool HasStartOpcode = !DebugData->GuestOpcodes.empty();
++    const auto StartOpcode = HasStartOpcode ? DebugData->GuestOpcodes.back().GuestEntryOffset : 0;
+     EmitX87PCCopy = X87PCCopy::Precision53;
+     while (true) {
+       if (HasPrecisionControl) {
+@@ -1074,6 +1080,9 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+         auto Start = &CopyStart[static_cast<int>(EmitX87PCCopy)];
+         BindOrRestart(Start);
+         X87PCCopyStart = Start;
++        if (EmitX87PCCopy != X87PCCopy::Precision53 && HasStartOpcode) {
++          DebugData->GuestOpcodes.push_back({StartOpcode, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
++        }
+       }
+ 
+       for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {

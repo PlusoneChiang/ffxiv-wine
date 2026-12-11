@@ -1,0 +1,148 @@
+From 91d31d4b83d3907170f015551034b2a0c4dab121 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Sun, 8 Nov 2026 16:28:49 +0800
+Subject: [PATCH 31/62] FEXCore, Windows: Report fetch faults once, at the
+ first unfetchable byte
+
+An instruction fetch fault is raised by a break in JIT code and comes
+back through the access violation handlers, which go by the address
+alone. With the address in an RWX interval, HandleRWXAccessViolation
+took it for a write to a trapped page, invalidated the page and resumed
+at the same instruction. An instruction split across a page end into
+unfetchable memory spun forever and the guest never saw the fault, as
+did one that reached the length limit in ReadByte. A fetch in the
+lookup cache spun the same way in the overcommit handler.
+
+- The Windows frontends skip all of their access violation handling
+  for an execute fault. The call-ret stack, the lookup cache, the JIT
+  guard page and trapped pages only take data accesses. The test is
+  for execute rather than for write, so a misreported atomic write
+  can't break SMC detection.
+- The fault address is SynchronousFaultData.FaultAddress, the start of
+  the instruction plus its InstSize. InstSize was only set once the
+  instruction decoded, so when the zeros read in place of the
+  unfetchable bytes made it invalid, a C4 at the end of a page for one,
+  the fault was reported at the start of the instruction, on the
+  previous page. The decoder now sets InstSize to the offset of the
+  first byte it could not fetch. The length limit still reports the
+  start of the instruction.
+- ReadByte and ReadData read nothing more of an instruction once a
+  byte of it could not be fetched. Another process can make the page
+  executable between two reads, and the reads after it then went on:
+  the 00 read in place of a page's first byte took a ModRM and a
+  displacement from the page, and the fault was reported two bytes
+  into the instruction.
+---
+ FEXCore/Source/Interface/Core/Frontend.cpp | 17 +++++++++++++++--
+ Source/Windows/ARM64EC/Module.cpp          |  4 ++--
+ Source/Windows/Common/Exception.h          |  8 ++++++++
+ Source/Windows/WOW64/Module.cpp            |  2 +-
+ 4 files changed, 26 insertions(+), 5 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 377bf3de2..1ba8e44b7 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -135,7 +135,12 @@ int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
+   return Size;
+ }
+ 
++// A byte that couldn't be fetched ends the reads of the instruction: another process can make the page readable again
++// before the next read, which would then go on past that byte and move where the fetch fault is reported.
+ uint8_t Decoder::ReadByte() {
++  if (HitNonExecutableRange) {
++    return 0;
++  }
+   std::optional<uint8_t> Byte = PeekByte(0);
+   if (!Byte || InstructionSize == MAX_INST_SIZE) {
+     HitNonExecutableRange = true;
+@@ -164,11 +169,11 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
+   uint64_t Address = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize);
+   LastFieldReadOffset = (uint8_t)InstructionSize;
+   LastFieldReadSize = Size;
+-  auto ReadableSize = CheckRangeExecutable(Address, Size);
++  // See ReadByte
++  auto ReadableSize = HitNonExecutableRange ? 0 : CheckRangeExecutable(Address, Size);
+   if (ReadableSize == Size) {
+     std::memcpy(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size);
+   } else {
+-    HitNonExecutableRange = true;
+     // See PeekByte, this specific case may cause some executable memory to read as 0 but it doesn't matter as the entire instruction will be rolled back anyway.
+     Res = 0;
+   }
+@@ -182,6 +187,10 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
+ #else
+   SkipBytes(std::abs(ReadableSize));
+ #endif
++  // Only once the readable bytes are skipped, as ReadByte reads nothing more after it
++  if (ReadableSize != Size) {
++    HitNonExecutableRange = true;
++  }
+ 
+   if (Relocations) {
+     uint32_t SectionOffset = static_cast<uint32_t>(Address - SectionMinAddress);
+@@ -1128,6 +1137,10 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
+     // A decode error can be caused by substituting zero for an inaccessible
+     // instruction byte, so the instruction fetch fault takes priority.
+     if (HitNonExecutableRange) {
++      // ReadByte and ReadData stop at the first byte they can't fetch, so InstructionSize is its offset. InstSize is only
++      // set once the instruction decoded, and the zeros read in place of that byte can make it invalid before. The length
++      // limit is not a fetch failure and is reported at the start of the instruction.
++      DecodeInst->InstSize = InstructionSize == MAX_INST_SIZE ? 0 : InstructionSize;
+       return DecodeInst->InstSize ? DecodedBlockStatus::PARTIAL_DECODE_INST : DecodedBlockStatus::NOEXEC_INST;
+     }
+ 
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 441e42192..106af4086 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1094,7 +1094,7 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+     return true;
+   }
+ 
+-  if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
++  if (FEX::Windows::IsDataAccessViolation(*Exception)) {
+     const auto FaultAddress = static_cast<uint64_t>(Exception->ExceptionInformation[1]);
+ 
+     if (FEX::Windows::CallRetStack::HandleAccessViolation(Thread, FaultAddress, NativeContext->X17)) {
+@@ -1166,7 +1166,7 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+ 
+ NTSTATUS ResetToConsistentState(EXCEPTION_RECORD* Exception, CONTEXT* GuestContext, ARM64_NT_CONTEXT* NativeContext) {
+   bool Cont {};
+-  if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
++  if (FEX::Windows::IsDataAccessViolation(*Exception)) {
+     const auto FaultAddress = static_cast<uint64_t>(Exception->ExceptionInformation[1]);
+ 
+     if (OvercommitTracker) {
+diff --git a/Source/Windows/Common/Exception.h b/Source/Windows/Common/Exception.h
+index 1486570ee..e46e3f19d 100644
+--- a/Source/Windows/Common/Exception.h
++++ b/Source/Windows/Common/Exception.h
+@@ -79,6 +79,14 @@ static inline bool IsSegmentLoad(TReg Rip) {
+   }
+ }
+ 
++// Whether an access violation can be one of FEX's own faults. The call-ret stack, the lookup cache, the JIT guard page and
++// trapped pages only take data accesses, as guest code is compiled and never run in place. An execute fault is a failed
++// guest fetch that FEX raised, or on ARM64EC a native jump into memory that can't run. Handling either as one of these
++// would resume at the same instruction, to fault again.
++static inline bool IsDataAccessViolation(const EXCEPTION_RECORD& Record) {
++  return Record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && Record.ExceptionInformation[0] != EXCEPTION_EXECUTE_FAULT;
++}
++
+ template<typename TReg>
+ static inline EXCEPTION_RECORD HandleGuestException(FEXCore::Core::CpuStateFrame::SynchronousFaultDataStruct& Fault,
+                                                     const EXCEPTION_RECORD& Src, TReg& Rip, TReg Rax, TReg Cx, BOOL& FirstChance) {
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 37ecb7276..3a06b2ce7 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -1307,7 +1307,7 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+   auto Thread = GetTLS().ThreadState();
+   FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedSignalTime);
+ 
+-  if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
++  if (FEX::Windows::IsDataAccessViolation(*Exception)) {
+     const auto FaultAddress = static_cast<uint64_t>(Exception->ExceptionInformation[1]);
+     // A fault outside of the JIT, in a syscall that writes guest memory for one, takes FEX locks below
+     ScopedSyscallCallback Callback;

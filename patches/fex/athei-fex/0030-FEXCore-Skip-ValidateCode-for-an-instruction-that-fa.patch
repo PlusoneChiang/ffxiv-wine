@@ -1,0 +1,58 @@
+From 6f18a8facc020c87fc76420965703e1c0839fcea Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Sun, 8 Nov 2026 16:27:43 +0800
+Subject: [PATCH 30/62] FEXCore: Skip ValidateCode for an instruction that
+ failed to decode
+
+A decode error, a fetch fault at the first byte of an instruction and
+an instruction past the 15-byte length limit leave InstSize 0, as the
+length is not known. Under full SMC checks such an instruction still
+got a ValidateCode of length 0, which compared TMP1 without writing it.
+The check reported changed code, the block was invalidated and compiled
+again, and the guest never saw its exception. This hung opcodes the
+decoder rejects and instruction fetch faults with FEX_SMCCHECKS=full.
+
+- GenerateIR skips the check and its block split for InstSize 0. An
+  opcode that decoded fully but has no dispatcher keeps its size and
+  its check, and so does a partial fetch fault, which keeps the bytes
+  it could read.
+- ValidateCode compares WorkingReg, so a length of 0 reports unchanged,
+  as it did before the check moved to crc32.
+
+On Linux with full SMC checks a block with a failed decode is not
+revalidated after a plain write, as full mode has no write trap there.
+Windows traps the page, so a write invalidates the block. This matches
+the behaviour before the check moved to crc32.
+---
+ FEXCore/Source/Interface/Core/Core.cpp          | 4 +++-
+ FEXCore/Source/Interface/Core/JIT/BranchOps.cpp | 2 +-
+ 2 files changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 7beae3f09..ffdba7db4 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -649,7 +649,9 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+           Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
+         }
+ 
+-        if (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection) {
++        // A decode error, a fetch fault at the first byte and an instruction past the 15-byte length limit have InstSize 0,
++        // as the length isn't known, which leaves no range to validate. A partial fetch fault keeps the bytes it could read.
++        if ((Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection) && DecodedInfo->InstSize) {
+           auto ExistingCodePtr = reinterpret_cast<uint8_t*>(Block.Entry + BlockInstructionsLength);
+           auto InstAddressReg = Thread->OpDispatcher->_EntrypointOffset(GPRSize, InstAddress - GuestRIP);
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index ae3ed51e4..b9a015f0d 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -365,7 +365,7 @@ DEF_OP(ValidateCode) {
+     WorkingReg = TMP1;
+   }
+ 
+-  sub(ARMEmitter::Size::i32Bit, Dst, TMP1, CRC32Reg);
++  sub(ARMEmitter::Size::i32Bit, Dst, WorkingReg, CRC32Reg);
+ 
+   ARMEmitter::ForwardLabel End;
+   cbz_OrRestart(ARMEmitter::Size::i32Bit, Dst, &End);

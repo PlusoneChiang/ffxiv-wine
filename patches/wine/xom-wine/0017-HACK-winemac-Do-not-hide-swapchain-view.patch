@@ -1,0 +1,32 @@
+From 15dbcc9668097c113a4ac787a1f02e7ad340f07f Mon Sep 17 00:00:00 2001
+From: Marc-Aurel Zent <mzent@codeweavers.com>
+Date: Mon, 7 Sep 2026 22:14:30 +0200
+Subject: [PATCH 17/28] HACK: winemac: Do not hide swapchain view.
+
+(cherry picked from commit 7f03459b66505f12599b76d428a21fd62f55bdaf)
+---
+ dlls/winemac.drv/surface.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/winemac.drv/surface.c b/dlls/winemac.drv/surface.c
+index b688052f4f3..f05e64dc65a 100644
+--- a/dlls/winemac.drv/surface.c
++++ b/dlls/winemac.drv/surface.c
+@@ -176,7 +176,7 @@ static BOOL macdrv_surface_flush(struct window_surface *window_surface, const RE
+     /* The window may have been previously drawn with client_surface, for example, when the window
+      * had been a target for a D3D swapchain. Hide the client_view so that it doesn't occlude the
+      * content in the window_surface */
+-    if ((data = get_win_data(window_surface->hwnd)))
++    /*if ((data = get_win_data(window_surface->hwnd)))
+     {
+         if (data->client_view)
+         {
+@@ -184,7 +184,7 @@ static BOOL macdrv_surface_flush(struct window_surface *window_surface, const RE
+             data->client_view = NULL;
+         }
+         release_win_data(data);
+-    }
++    } */
+ 
+     return TRUE;
+ }

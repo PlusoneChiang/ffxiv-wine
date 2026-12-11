@@ -1,0 +1,88 @@
+From 4ec51beb3cd279162fb53385ca89fa9d518bacb3 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Sat, 31 Oct 2026 23:36:23 +0800
+Subject: [PATCH 26/62] FEXCore: Skip the parity of TEST of two bits of FNSTSW
+ AX for JP
+
+MSVC tests x87 compares with TEST AH, 5 or 0x44 and JP or JNP. Only two
+bits can be set in the value that PF is taken from, so in reduced
+precision mode the branch tests their XOR instead of a full parity.
+PF itself is still written.
+---
+ FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp  | 13 +++++++++++++
+ FEXCore/Source/Interface/Core/OpcodeDispatcher.h    | 10 +++++++++-
+ .../Source/Interface/Core/OpcodeDispatcher/X87.cpp  |  1 +
+ 3 files changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index b9b25fa28..a2b23f78f 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -745,6 +745,14 @@ void OpDispatchBuilder::CondJUMPOp(OpcodeArgs) {
+     auto Cond = DecodeNZCVCondition(OP);
+     if (Cond) {
+       CondJump_ = CondJumpNZCV(*Cond);
++    } else if (Op->PC == X87TestNextPC) {
++      // Only the two bits of the mask can be set in the value PF is taken from, so its parity is their XOR. This reads
++      // PF like any other PF branch, which keeps its store for a fault in the block after this one.
++      LOGMAN_THROW_A_FMT(OP == 0xA || OP == 0xB, "only PF left");
++      const auto Low = std::countr_zero(X87TestMask);
++      const auto High = std::bit_width(X87TestMask) - 1;
++      Ref PF = GetRFLAG(FEXCore::X86State::RFLAG_PF_RAW_LOC);
++      CondJump_ = CondJumpBit(_XorShift(OpSize::i32Bit, PF, PF, ShiftType::LSR, High - Low), Low, OP == 0xB);
+     } else {
+       LOGMAN_THROW_A_FMT(OP == 0xA || OP == 0xB, "only PF left");
+       CondJump_ = CondJumpBit(LoadPFRaw(false, false), 0, OP == 0xB);
+@@ -1071,6 +1079,11 @@ void OpDispatchBuilder::TESTOp(OpcodeArgs, uint32_t SrcIndex, bool DestRAX) {
+     auto Res = _And(OpSize::i32Bit, Dest, Src);
+     CalculatePF(Res);
+     SetNZ_ZeroCV(OpSize::i32Bit, Res);
++
++    if (Op->PC == X87StatusNextPC && Size == OpSize::i8Bit && std::popcount(Const) == 2) {
++      X87TestNextPC = Op->PC + Op->InstSize;
++      X87TestMask = Const;
++    }
+   } else {
+     HandleNZ00Write();
+     CalculatePF(_AndWithFlags(Size, Dest, Src));
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index 4a823344b..ec78431d5 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -168,8 +168,10 @@ public:
+     // Need to clear any named constants that were cached.
+     ClearCachedNamedConstants();
+ 
+-    // SSA values don't cross blocks.
++    // SSA values don't cross blocks, and a block can be entered from elsewhere.
+     X87CompareNextPC = X87NoPC;
++    X87StatusNextPC = X87NoPC;
++    X87TestNextPC = X87NoPC;
+   }
+ 
+   IRPair<IROp_Jump> Jump() {
+@@ -1467,6 +1469,12 @@ private:
+   Ref X87CompareC0 {};
+   Ref X87CompareC2 {};
+   Ref X87CompareC3 {};
++  // The instruction after a FNSTSW AX in reduced precision mode.
++  uint64_t X87StatusNextPC {X87NoPC};
++  // The instruction after an 8-bit TEST of anything with an immediate of two bits that directly follows such a FNSTSW AX,
++  // and that immediate.
++  uint64_t X87TestNextPC {X87NoPC};
++  uint64_t X87TestMask {};
+ 
+   struct JumpTargetInfo {
+     Ref BlockEntry;
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
+index 123f1b18a..eb3f6933e 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
+@@ -855,6 +855,7 @@ void OpDispatchBuilder::X87FNSTSW(OpcodeArgs, bool DestRAX) {
+ 
+   if (DestRAX) {
+     StoreGPRRegister(X86State::REG_RAX, StatusWord, OpSize::i16Bit);
++    X87StatusNextPC = ReducedPrecisionMode ? Op->PC + Op->InstSize : X87NoPC;
+   } else {
+     StoreResultGPR(Op, StatusWord);
+   }

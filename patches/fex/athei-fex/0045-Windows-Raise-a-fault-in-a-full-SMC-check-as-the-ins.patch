@@ -1,0 +1,212 @@
+From 5a462e57fe55d111b1595f4a06c785db393f1551 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Sun, 15 Nov 2026 00:29:06 +0400
+Subject: [PATCH 45/62] Windows: Raise a fault in a full SMC check as the
+ instruction's fetch fault
+
+With full SMC checks, compiled code reads an instruction's bytes before
+it runs it, in ValidateCode. A fault in that read reached the guest as a
+data read at an address Windows runs or raises a fetch fault for: a block
+compiled before a guard was armed on its page used the guard up as a data
+read, and a page decommitted under a running block gave a read fault.
+
+The handlers now take such a read for the fetch it stands in for: [0]
+says execute and [1] is the first byte that can't be fetched. An access
+violation goes through HandleFetchFault, which raises it or runs the
+instruction again where the page is executable, as after losing Wine's
+race for a guard. A guard the read used up is raised as the fetch's guard
+exception.
+
+The read is told by its instruction: ValidateCode loads each part with a
+post-indexed load and adds it to the CRC with a CRC32 of the loaded
+register, and the JIT emits no other CRC32, as the guest's CRC32 is
+CRC32C. ValidateCode now also gets the instruction's RIP entry, which an
+instruction without side effects lacked.
+---
+ FEXCore/Source/Interface/Context/Context.h    |  1 +
+ FEXCore/Source/Interface/Core/Core.cpp        | 38 +++++++++++++++++--
+ .../Source/Interface/Core/JIT/BranchOps.cpp   |  3 ++
+ .../Interface/Core/JIT/EncryptionOps.cpp      |  1 +
+ FEXCore/include/FEXCore/Core/Context.h        |  3 ++
+ Source/Windows/ARM64EC/Module.cpp             |  4 +-
+ Source/Windows/Common/Exception.h             | 16 ++++++++
+ Source/Windows/WOW64/Module.cpp               |  4 +-
+ 8 files changed, 64 insertions(+), 6 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 89b3939eb..4fcca64f3 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -153,6 +153,7 @@ public:
+   uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread) override;
+ 
+   uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
++  bool IsCodeValidationRead(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) const override;
+   uint32_t ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs, uint64_t PSTATE) override;
+   void SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint32_t EFLAGS) override;
+ 
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index b3c8e1dc5..84bc7c435 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -187,6 +187,33 @@ uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* T
+   return Frame->State.rip;
+ }
+ 
++bool ContextImpl::IsCodeValidationRead(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) const {
++  if (!IsAddressInCodeBuffer(Thread, HostPC)) {
++    return false;
++  }
++
++  // ValidateCode loads each part of the code into TMP3 with a post-indexed LDR, LDRH or LDRB from TMP2 and adds it to
++  // the CRC in TMP1 with a CRC32B, H, W or X right after. Nothing else in the JIT emits these CRC32s: the guest's CRC32
++  // is CRC32C, see DEF_OP(ValidateCode) and DEF_OP(CRC32).
++  const auto* Code = reinterpret_cast<const uint32_t*>(HostPC);
++  const uint32_t Load = Code[0];
++  const uint32_t CRC = Code[1];
++  constexpr uint32_t LoadPostIndexMask = 0x3fe00c00, LoadPostIndex = 0x38400400;
++  constexpr uint32_t CRC32Mask = 0x7fe0f000, CRC32 = 0x1ac04000;
++  const auto Rt = [](uint32_t Inst) {
++    return Inst & 0x1f;
++  };
++  const auto Rd = Rt;
++  const auto Rn = [](uint32_t Inst) {
++    return (Inst >> 5) & 0x1f;
++  };
++  const auto Rm = [](uint32_t Inst) {
++    return (Inst >> 16) & 0x1f;
++  };
++  return (Load & LoadPostIndexMask) == LoadPostIndex && Rt(Load) == CPU::TMP3.Idx() && Rn(Load) == CPU::TMP2.Idx() &&
++         (CRC & CRC32Mask) == CRC32 && Rm(CRC) == CPU::TMP3.Idx() && Rd(CRC) == CPU::TMP1.Idx();
++}
++
+ uint32_t ContextImpl::ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs,
+                                                  uint64_t PSTATE) {
+   const auto Frame = Thread->CurrentFrame;
+@@ -647,13 +674,16 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+         // context once this flush has written it back.
+         Thread->OpDispatcher->FlushRegisterCache(true);
+ 
+-        if (ExtendedDebugInfo || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)) {
++        // A decode error, a fetch fault at the first byte and an instruction past the 15-byte length limit have InstSize 0,
++        // as the length isn't known, which leaves no range to validate. A partial fetch fault keeps the bytes it could read.
++        const bool ValidatesCode = (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection) && DecodedInfo->InstSize;
++
++        // A fault in ValidateCode is the instruction's fetch fault, which needs its RIP, see IsCodeValidationRead
++        if (ExtendedDebugInfo || ValidatesCode || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)) {
+           Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
+         }
+ 
+-        // A decode error, a fetch fault at the first byte and an instruction past the 15-byte length limit have InstSize 0,
+-        // as the length isn't known, which leaves no range to validate. A partial fetch fault keeps the bytes it could read.
+-        if ((Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection) && DecodedInfo->InstSize) {
++        if (ValidatesCode) {
+           auto ExistingCodePtr = reinterpret_cast<uint8_t*>(Block.Entry + BlockInstructionsLength);
+           auto InstAddressReg = Thread->OpDispatcher->_EntrypointOffset(GPRSize, InstAddress - GuestRIP);
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index b9a015f0d..cccc374e8 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -331,6 +331,9 @@ DEF_OP(ValidateCode) {
+   const auto Dst = GetReg(Node);
+   const auto CRC32Reg = GetReg(Op->crc);
+ 
++  // A load into TMP3 from TMP2 followed by a CRC32 (not CRC32C) of TMP3 into TMP1 is how IsCodeValidationRead tells a
++  // fault in these loads, the instruction's fetch fault, from the guest's own reads. Keep the pair and its registers,
++  // and keep these the only CRC32s.
+   // Changes to TMP1
+   auto WorkingReg = ARMEmitter::XReg::zr;
+   auto BaseReg = TMP2;
+diff --git a/FEXCore/Source/Interface/Core/JIT/EncryptionOps.cpp b/FEXCore/Source/Interface/Core/JIT/EncryptionOps.cpp
+index 33dbedf3a..bedf88d75 100644
+--- a/FEXCore/Source/Interface/Core/JIT/EncryptionOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/EncryptionOps.cpp
+@@ -150,6 +150,7 @@ DEF_OP(CRC32) {
+   const auto Src1 = GetReg(Op->Src1);
+   const auto Src2 = GetReg(Op->Src2);
+ 
++  // Only CRC32C: IsCodeValidationRead takes a load followed by a plain CRC32 for ValidateCode
+   switch (Op->SrcSize) {
+   case IR::OpSize::i8Bit: crc32cb(Dst.W(), Src1.W(), Src2.W()); break;
+   case IR::OpSize::i16Bit: crc32ch(Dst.W(), Src1.W(), Src2.W()); break;
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+index 27045fdf7..1969cfd6e 100644
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -86,6 +86,9 @@ public:
+   ///< State reconstruction helpers
+   ///< Reconstructs the guest RIP from the passed in thread context and related Host PC.
+   FEX_DEFAULT_VISIBILITY virtual uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
++  ///< Whether the instruction at HostPC in JIT code reads the guest's code for a full SMC check (ValidateCode), which
++  ///< stands in for the fetch of the instruction at the RIP RestoreRIPFromHostPC gives for it.
++  FEX_DEFAULT_VISIBILITY virtual bool IsCodeValidationRead(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) const = 0;
+   /**
+    * @brief Reconstructs a compacted EFLAGS from FEX's internal EFLAG representation.
+    *
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 3d2d9c2ae..ac8db0dac 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -871,7 +871,9 @@ static void RethrowGuestException(FEXCore::Core::InternalThreadState* Thread, co
+   auto GuestContext = StoreStateToPackedECContext(Thread, HostContext.Fpcr, HostContext.Fpsr);
+   LogMan::Msg::DFmt("pc: {:X} rip: {:X}", HostContext.Pc, GuestContext.Pc);
+ 
+-  RaiseException(Thread, Rec, GuestContext);
++  EXCEPTION_RECORD GuestRec = Rec;
++  FEX::Windows::ApplyCodeValidationFault(*CTX, Thread, GuestRec, HostContext.Pc, GuestContext.Pc);
++  RaiseException(Thread, GuestRec, GuestContext);
+ }
+ 
+ [[noreturn]]
+diff --git a/Source/Windows/Common/Exception.h b/Source/Windows/Common/Exception.h
+index d4fe1c4b3..6bf369be2 100644
+--- a/Source/Windows/Common/Exception.h
++++ b/Source/Windows/Common/Exception.h
+@@ -5,8 +5,10 @@
+ #include <windef.h>
+ #include <winternl.h>
+ 
++#include <FEXCore/Core/Context.h>
+ #include <FEXCore/Utils/ArchHelpers/Arm64.h>
+ #include <FEXCore/Utils/LogManager.h>
++#include <FEXCore/Utils/TypeDefines.h>
+ #include <FEXCore/Debug/InternalThreadState.h>
+ 
+ #include "InvalidationTracker.h"
+@@ -233,6 +235,20 @@ static inline EXCEPTION_RECORD HandleGuestException(TMutex& ThreadCreationMutex,
+   return Dst;
+ }
+ 
++// With full SMC checks, compiled code reads an instruction's bytes before it runs it. A fault in that read, Rec of the
++// access at HostPc, is the one the instruction's fetch takes on hardware, at its RIP Rip: [0] says execute, and [1] is
++// the first byte that can't be fetched, the instruction's or the faulting page's first. A guard that read used up was
++// the fetch's. Called before ApplyFetchFault, which then raises the fault or runs the instruction again.
++static inline void ApplyCodeValidationFault(FEXCore::Context::Context& CTX, FEXCore::Core::InternalThreadState* Thread,
++                                            EXCEPTION_RECORD& Rec, uint64_t HostPc, uint64_t Rip) {
++  if ((Rec.ExceptionCode != EXCEPTION_ACCESS_VIOLATION && Rec.ExceptionCode != STATUS_GUARD_PAGE_VIOLATION) ||
++      Rec.NumberParameters != 2 || Rec.ExceptionInformation[0] != EXCEPTION_READ_FAULT || !CTX.IsCodeValidationRead(Thread, HostPc)) {
++    return;
++  }
++  Rec.ExceptionInformation[0] = EXCEPTION_EXECUTE_FAULT;
++  Rec.ExceptionInformation[1] = std::max<uint64_t>(Rec.ExceptionInformation[1] & FEXCore::Utils::FEX_PAGE_MASK, Rip);
++}
++
+ // The decoder stays out of guard pages, so executing one ends in the execute fault of a block that stopped there. Passes
+ // the fault in Rec, as returned by HandleGuestException, to Handle(Address), which takes the first byte that couldn't be
+ // fetched. Rec becomes the guard page's one exception if that's what Handle says, after which the guest's next attempt
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 6299c2734..eddb449d0 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -1450,7 +1450,9 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+   WOW64_CONTEXT* WowContext = Context::ReconstructWowContext(Context);
+ 
+   LogMan::Msg::DFmt("pc: {:X} eip: {:X} code: {:X}", Context->Pc, WowContext->Eip, Exception->ExceptionCode);
+-  if (Exception::RaiseException(Thread, Ptrs->ExceptionRecord, WowContext, Thread->CurrentFrame->SynchronousFaultData)) {
++  EXCEPTION_RECORD GuestException = *Exception;
++  FEX::Windows::ApplyCodeValidationFault(*CTX, Thread, GuestException, Context->Pc, WowContext->Eip);
++  if (Exception::RaiseException(Thread, &GuestException, WowContext, Thread->CurrentFrame->SynchronousFaultData)) {
+     // The thread state is in the frame, so this only has to get back into the dispatcher, as for a suspend
+     Context->Pc = SignalDelegator->GetConfig().AbsoluteLoopTopAddressFillSRA;
+     Context->X1 = 0; // Clear ENTRY_FILL_SRA_SINGLE_INST_REG

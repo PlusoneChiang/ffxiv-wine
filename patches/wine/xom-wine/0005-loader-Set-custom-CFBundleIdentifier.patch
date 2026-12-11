@@ -1,0 +1,23 @@
+From 18350e54fc9e3d62acf8d7703631139bd40c3a33 Mon Sep 17 00:00:00 2001
+From: Marc-Aurel Zent <mzent@codeweavers.com>
+Date: Mon, 7 Sep 2026 13:12:51 +0200
+Subject: [PATCH 05/28] loader: Set custom CFBundleIdentifier.
+
+(cherry picked from commit 6ef64b5b0b1befd8b4fe21b5fd31cd2e51e45f25)
+---
+ loader/wine_info.plist.in | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/loader/wine_info.plist.in b/loader/wine_info.plist.in
+index 6495b8f90f0..8aae6788771 100644
+--- a/loader/wine_info.plist.in
++++ b/loader/wine_info.plist.in
+@@ -9,7 +9,7 @@
+     <key>CFBundleExecutable</key>
+     <string>wine</string>
+     <key>CFBundleIdentifier</key>
+-    <string>org.winehq.wine</string>
++    <string>dezent.XIV-on-Mac.wine</string>
+     <key>CFBundleInfoDictionaryVersion</key>
+     <string>6.0</string>
+     <key>CFBundleName</key>

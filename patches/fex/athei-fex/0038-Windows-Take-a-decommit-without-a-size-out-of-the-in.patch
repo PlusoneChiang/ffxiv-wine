@@ -1,0 +1,88 @@
+From 42d4699745ad49eaebf91c8de7de5c6b85a645b3 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Mon, 9 Nov 2026 23:39:27 +0800
+Subject: [PATCH 38/62] Windows: Take a decommit without a size out of the
+ intervals
+
+MEM_DECOMMIT with a size of 0 decommits the whole allocation from its
+base, but Wine reports the size it was given, 0, to the notification
+after the syscall. That invalidated an empty range, so the decommitted
+code stayed in the executable intervals, and the next compile that
+reached it read uncommitted memory and stalled the process.
+
+When a successful free reports no size, walk the allocation, which is
+still reserved, to its end and take that range out instead. A release
+reports the size it freed, so only such a decommit gets there.
+---
+ Source/Windows/ARM64EC/Module.cpp             |  2 +-
+ Source/Windows/Common/InvalidationTracker.cpp | 16 ++++++++++++++++
+ Source/Windows/Common/InvalidationTracker.h   |  2 ++
+ Source/Windows/WOW64/Module.cpp               |  2 +-
+ 4 files changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 9993b1758..9f1ae1c16 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1351,7 +1351,7 @@ void NotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, NT
+     After, [&] { return InvalidationTracker->FreeTakesCodeAway(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size)); },
+     [&](bool CodeLockHeld) {
+       if (!Status) {
+-        InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), true, CodeLockHeld);
++        InvalidationTracker->HandleMemoryFreeNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), CodeLockHeld);
+       }
+     });
+ }
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 3e3973e3a..606e4ae34 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -342,6 +342,22 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
+   InvalidateIntervalInternal(AlignedBase, AlignedSize, CodeLockHeld);
+ }
+ 
++void InvalidationTracker::HandleMemoryFreeNotification(uint64_t Address, uint64_t Size, bool CodeLockHeld) {
++  // A release reports what it freed, but Wine reports no size for a decommit without one, which decommits the whole
++  // allocation from its base. The allocation is still reserved, so its regions are walked to its end.
++  if (Address && !Size) {
++    MEMORY_BASIC_INFORMATION Info;
++    uint64_t End = Address;
++    while (!NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(End), MemoryBasicInformation, &Info, sizeof(Info), nullptr) &&
++           Info.State != MEM_FREE && reinterpret_cast<uint64_t>(Info.AllocationBase) == Address) {
++      End = reinterpret_cast<uint64_t>(Info.BaseAddress) + Info.RegionSize;
++    }
++    Size = End - Address;
++  }
++
++  InvalidateAlignedInterval(Address, Size, true, CodeLockHeld);
++}
++
+ bool InvalidationTracker::OverlapsExecutableInterval(uint64_t Address, uint64_t Size) {
+   const auto AlignedBase = Address & FEXCore::Utils::FEX_PAGE_MASK;
+   const auto AlignedEnd = (Address + Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
+diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
+index 0546d25c4..5c565124e 100644
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -39,6 +39,8 @@ public:
+   // InvalidateContainingSection before it. Ends the range that call kept out of the intervals, if it found a section.
+   void FinishSectionUnmap();
+   void InvalidateAlignedInterval(uint64_t Address, uint64_t Size, bool Free, bool CodeLockHeld = false);
++  // Called after a successful free syscall, with the range it reported
++  void HandleMemoryFreeNotification(uint64_t Address, uint64_t Size, bool CodeLockHeld);
+ 
+   // Whether a syscall giving the range the protection Prot takes code away, in which case the caller must hold the code
+   // invalidation mutex from before the syscall until its intervals are updated after it. A compile reading a page that
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 867aa4f14..28a7d133e 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -1503,7 +1503,7 @@ void BTCpuNotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL Afte
+     After, [&] { return InvalidationTracker->FreeTakesCodeAway(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size)); },
+     [&](bool CodeLockHeld) {
+       if (!Status) {
+-        InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), true, CodeLockHeld);
++        InvalidationTracker->HandleMemoryFreeNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), CodeLockHeld);
+       }
+     });
+ }

@@ -1,0 +1,41 @@
+From ea80b4dd5d874bdebb55ba85218f72e4ae2b7177 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Fri, 23 Oct 2026 10:41:52 +0800
+Subject: [PATCH 11/62] Windows: Only drop section views in
+ InvalidateContainingSection
+
+UnmapViewOfFile reaches InvalidateContainingSection before the unmap,
+whatever the address is. For an address in a free region the function
+took the AllocationBase of 0 as the section base, invalidated all code
+from 0 to the end of the free region and dropped that range from
+XIntervals and RWXIntervals, live code included. For an address in a
+private allocation, such as a guest JIT heap, it dropped that whole
+allocation from the tracking although the unmap then fails. The caller
+also passed the range to HandleImageUnmap.
+
+Only a view of a section, an image or a mapped file, can be unmapped,
+so return an empty range for any other memory, free memory (type 0)
+included, as for a failed query. Wine's kernel32 virtual test calls
+UnmapViewOfFile((void *)0xdeadbeef) and crashed in i386 processes after
+it.
+---
+ Source/Windows/Common/InvalidationTracker.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 3e6823aa6..3c663c481 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -188,6 +188,12 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
+     return {Address, 0};
+   }
+ 
++  // Only a view of a section can be unmapped. For free memory (type 0) or a private allocation the unmap fails, and
++  // the allocation, which may hold live code, must stay tracked.
++  if (Info.Type != MEM_IMAGE && Info.Type != MEM_MAPPED) {
++    return {Address, 0};
++  }
++
+   const auto SectionBase = reinterpret_cast<uint64_t>(Info.AllocationBase);
+   auto SectionSize = reinterpret_cast<uint64_t>(Info.BaseAddress) + Info.RegionSize - SectionBase;
+ 

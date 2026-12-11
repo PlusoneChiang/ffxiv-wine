@@ -1,0 +1,323 @@
+From 390e426513c152097ecdde9478e348dc09b9e9fc Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Fri, 23 Oct 2026 12:44:57 +0800
+Subject: [PATCH 15/62] FEXCore, Windows: Raise #GP for SS loads Windows
+ rejects
+
+MOV and POP to SS loaded any selector. In user code SS takes only a
+present, writable data segment of DPL 3 through a selector of RPL 3;
+any other selector raises #GP with SS and ESP unchanged. Wine's ntdll
+exception test expects that for "push %cs; pop %ss" on i386, and under
+FEX the following "pop %eax; ret" then returned to the wrong address
+and the test crashed.
+
+An SS load now faults for a null selector everywhere. The rest depends
+on the descriptor, which only the Windows frontends fill in:
+
+- They create their code segment as a present execute/read user code
+  segment, and 0x2b and 0x53 as present read/write user data, the data
+  segments Windows gives user code. The ARM64EC frontend now
+  value-initializes its table, as WOW64 already did, so the other
+  entries are 0 there too instead of heap contents.
+- On Windows an SS load faults unless the descriptor is such a data
+  segment and the RPL is 3. The zero entries read as system
+  descriptors, as Windows has kernel, system or other code descriptors
+  at those places. A not-present segment, which x86 reports as #SS,
+  raises #GP too; Windows' tables have none that passes the other
+  checks.
+- The Linux frontend leaves S, DPL and P of its GDT entries zero, so
+  there a non-null selector faults only for a code descriptor, which
+  its LDT entries can be.
+---
+ .../Interface/Core/OpcodeDispatcher.cpp       | 28 ++++++++++++
+ Source/Windows/ARM64EC/Module.cpp             | 18 +++++++-
+ Source/Windows/WOW64/Module.cpp               | 16 +++++++
+ unittests/32Bit_ASM/Primary/Pop_Segments.asm  |  5 ++-
+ .../FlagM/Primary_32Bit.json                  | 38 +++++++++++++++-
+ unittests/InstructionCountCI/Primary.json     | 43 ++++++++++++++++++-
+ .../InstructionCountCI/Primary_32Bit.json     | 38 +++++++++++++++-
+ 7 files changed, 178 insertions(+), 8 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 561232ceb..3e1c767d7 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -4428,6 +4428,34 @@ Ref OpDispatchBuilder::SegmentLoadFaults(Ref Selector, uint32_t SegmentReg) {
+   // Past the end of its table. The null selector, index 0 of the GDT, passes this.
+   Ref Fault = _Select(OpSize::i32Bit, OpSize::i32Bit, CondClass::UGE, Index, Entries, Constant(1), Constant(0));
+ 
++  if (SegmentReg == FEXCore::X86Tables::DecodeFlags::FLAG_SS_PREFIX) {
++    // SS can't be null. The rest depends on the descriptor. For a selector past the end of its table, which faults
++    // anyway, read entry 0 instead of past the table.
++    Ref Null = _And(OpSize::i32Bit, Selector, Constant(0xfffc));
++    Fault = _Select(OpSize::i32Bit, OpSize::i32Bit, CondClass::EQ, Null, Constant(0), Constant(1), Fault);
++
++    Ref Offset =
++      _Select(OpSize::i32Bit, OpSize::i32Bit, CondClass::UGE, Index, Entries, Constant(0), _And(OpSize::i32Bit, Selector, Constant(0xfff8)));
++    Ref TableBase = _LoadContextGPRIndexed(Table, OpSize::i64Bit, offsetof(FEXCore::Core::CPUState, segment_arrays[0]), 8);
++    Ref Descriptor = _LoadMemGPR(OpSize::i64Bit, TableBase, Offset, OpSize::i8Bit, MemOffsetType::UXTW, 1);
++
++#ifdef _WIN32
++    // SS takes only a present, writable data segment of DPL 3 through a selector of RPL 3, the CPL of user code. The
++    // Windows frontends fill in their code segment and the data segments Windows gives user code. The entries they
++    // leave zero read as system descriptors and fault, as the kernel, system and other code descriptors at those
++    // places do on Windows. The access byte (bits 47:40) holds P (7), DPL (6:5), S (4), the code bit of the type (3)
++    // and, for data, W (1); the RPL goes above it.
++    Ref Access = _Bfe(OpSize::i64Bit, 8, 40, Descriptor);
++    Ref Checked = _And(OpSize::i32Bit, _Bfi(OpSize::i32Bit, 2, 8, Access, Selector), Constant(0x3fa));
++    Fault = _Select(OpSize::i32Bit, OpSize::i32Bit, CondClass::NEQ, Checked, Constant(0x3f2), Constant(1), Fault);
++#else
++    // SS also can't be a code segment. The Linux frontend leaves S, DPL and P of its GDT entries zero, so the type is
++    // all it can check. S (bit 44) and the code bit of the type (bit 43) are both set for a code segment.
++    Ref CodeBits = _Bfe(OpSize::i64Bit, 2, 43, Descriptor);
++    Fault = _Select(OpSize::i32Bit, OpSize::i32Bit, CondClass::EQ, CodeBits, Constant(3), Constant(1), Fault);
++#endif
++  }
++
+   return Fault;
+ }
+ 
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 4d5e1e725..7cc2a1d34 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1424,7 +1424,7 @@ NTSTATUS ThreadInit() {
+ 
+   // Default segment setup.
+   auto Frame = Thread->CurrentFrame;
+-  auto NewSegments = new FEXCore::Core::CPUState::gdt_segment[32];
++  auto NewSegments = new FEXCore::Core::CPUState::gdt_segment[32]();
+ 
+   // Setup initial code-segment GDT
+   auto& GDT = NewSegments[FEXCore::Core::CPUState::DEFAULT_USER_CS];
+@@ -1432,6 +1432,22 @@ NTSTATUS ThreadInit() {
+   FEXCore::Core::CPUState::SetGDTLimit(&GDT, 0xF'FFFFU);
+   GDT.L = 1; // L = Long Mode = 64-bit
+   GDT.D = 0; // D = Default Operand SIze = Reserved
++  // A present user code segment: execute/read and accessed, not a system descriptor
++  GDT.Type = 0xB;
++  GDT.S = 1;
++  GDT.DPL = 3;
++  GDT.P = 1;
++
++  // The data segments Windows gives user code, 0x2b (whose base the context sets to the TEB's for GS) and 0x53 (the
++  // 32-bit TEB's): present read/write data of DPL 3, which SS takes. An SS load of an entry left zero faults, as of the
++  // ones Windows has there, the 32-bit code segment at 0x23 among them.
++  for (const size_t Index : {5, 10}) {
++    auto& Data = NewSegments[Index];
++    Data.Type = 0x3;
++    Data.S = 1;
++    Data.DPL = 3;
++    Data.P = 1;
++  }
+ 
+   Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT] = &NewSegments[0];
+   // TODO: LDTs are currently unsupported, mirror them to GDT.
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 2a4c2ec6a..3d9eb224f 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -987,6 +987,22 @@ static void InitThreadLocked() {
+   FEXCore::Core::CPUState::SetGDTLimit(&GDT, 0xF'FFFFU);
+   GDT.L = 0; // L = Long Mode = 32-bit
+   GDT.D = 1; // D = Default Operand Size = 32-bit
++  // A present user code segment: execute/read and accessed, not a system descriptor
++  GDT.Type = 0xB;
++  GDT.S = 1;
++  GDT.DPL = 3;
++  GDT.P = 1;
++
++  // The data segments Windows gives user code, 0x2b and 0x53 (the 32-bit TEB's, whose base the context sets): present
++  // read/write data of DPL 3, which SS takes. An SS load of an entry left zero faults, as of the ones Windows has
++  // there, the 64-bit code segment at 0x33 among them.
++  for (const size_t Index : {5, 10}) {
++    auto& Data = NewSegments[Index];
++    Data.Type = 0x3;
++    Data.S = 1;
++    Data.DPL = 3;
++    Data.P = 1;
++  }
+ 
+   Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT] = &NewSegments[0];
+   // TODO: LDTs are currently unsupported, mirror them to GDT.
+diff --git a/unittests/32Bit_ASM/Primary/Pop_Segments.asm b/unittests/32Bit_ASM/Primary/Pop_Segments.asm
+index 4e4f4352f..e20ae1a96 100644
+--- a/unittests/32Bit_ASM/Primary/Pop_Segments.asm
++++ b/unittests/32Bit_ASM/Primary/Pop_Segments.asm
+@@ -9,7 +9,10 @@
+ %endif
+ 
+ mov esp, 0xe0000040
+-mov eax, 0
++; SS can't be null, so pop the data selector the test setup loads into DS.
++; Both halves of EAX hold it, since the 16-bit and 32-bit pops below read
++; the pushed words at different offsets.
++mov eax, 0x00170017
+ 
+ push eax
+ push eax
+diff --git a/unittests/InstructionCountCI/FlagM/Primary_32Bit.json b/unittests/InstructionCountCI/FlagM/Primary_32Bit.json
+index e788daf60..5ce71202b 100644
+--- a/unittests/InstructionCountCI/FlagM/Primary_32Bit.json
++++ b/unittests/InstructionCountCI/FlagM/Primary_32Bit.json
+@@ -78,10 +78,44 @@
+       ]
+     },
+     "pop ss": {
+-      "ExpectedInstructionCount": 22,
++      "ExpectedInstructionCount": 56,
+       "Comment": "0x17",
+       "ExpectedArm64ASM": [
+-        "ldr w20, [x8], #4",
++        "ldr w20, [x8]",
++        "ubfx w21, w20, #2, #1",
++        "ubfx w22, w20, #3, #13",
++        "add x0, x28, x21, lsl #1",
++        "ldrh w23, [x0, #1204]",
++        "mov w12, #0x1",
++        "mov w13, #0x0",
++        "mrs x14, nzcv",
++        "cmp w22, w23",
++        "csel w15, w12, w13, hs",
++        "and w16, w20, #0xfffc",
++        "cmp w16, #0x0 (0)",
++        "csel w15, w12, w15, eq",
++        "and w20, w20, #0xfff8",
++        "cmp w22, w23",
++        "csel w20, w13, w20, hs",
++        "add x0, x28, x21, lsl #3",
++        "ldr x21, [x0, #1184]",
++        "ldr x20, [x21, w20, uxtw]",
++        "ubfx x20, x20, #43, #2",
++        "cmp w20, #0x3 (3)",
++        "csel w20, w12, w15, eq",
++        "msr nzcv, x14",
++        "cbz w20, #+0x28",
++        "mov w20, #0x10000",
++        "str w20, [x28, #24]",
++        "mov w20, #0x0",
++        "mov w0, #0xb01",
++        "movk w0, #0x800d, lsl #16",
++        "str x0, [x28, #1296]",
++        "str x20, [x28, #1304]",
++        "ldr x0, [x28, #2808]",
++        "br x0",
++        "ldr w20, [x8]",
++        "add w8, w8, #0x4 (4)",
+         "ldrb w21, [x28, #1016]",
+         "mov w22, #0x1",
+         "and w21, w21, #0x1",
+diff --git a/unittests/InstructionCountCI/Primary.json b/unittests/InstructionCountCI/Primary.json
+index 98f338350..9d50d25f2 100644
+--- a/unittests/InstructionCountCI/Primary.json
++++ b/unittests/InstructionCountCI/Primary.json
+@@ -2560,9 +2560,47 @@
+       ]
+     },
+     "mov ss, ax": {
+-      "ExpectedInstructionCount": 12,
++      "ExpectedInstructionCount": 51,
+       "Comment": "0x8e",
+       "ExpectedArm64ASM": [
++        "sub sp, sp, #0x20 (32)",
++        "uxth w20, w4",
++        "ubfx w21, w20, #2, #1",
++        "ubfx w22, w20, #3, #13",
++        "add x0, x28, x21, lsl #1",
++        "ldrh w23, [x0, #1204]",
++        "mov w24, #0x1",
++        "mov w30, #0x0",
++        "mrs x18, nzcv",
++        "str w18, [sp]",
++        "cmp w22, w23",
++        "csel w18, w24, w30, hs",
++        "and w30, w20, #0xfffc",
++        "cmp w30, #0x0 (0)",
++        "csel w30, w24, w18, eq",
++        "and w20, w20, #0xfff8",
++        "mov w18, #0x0",
++        "cmp w22, w23",
++        "csel w20, w18, w20, hs",
++        "add x0, x28, x21, lsl #3",
++        "ldr x21, [x0, #1184]",
++        "ldr x20, [x21, w20, uxtw]",
++        "ubfx x20, x20, #43, #2",
++        "cmp w20, #0x3 (3)",
++        "csel w20, w24, w30, eq",
++        "ldr w21, [sp]",
++        "msr nzcv, x21",
++        "cbz w20, #+0x2c",
++        "mov w20, #0x10000",
++        "str x20, [x28, #24]",
++        "mov w20, #0x0",
++        "add sp, sp, #0x20 (32)",
++        "mov w0, #0xb01",
++        "movk w0, #0x800d, lsl #16",
++        "str x0, [x28, #1296]",
++        "str x20, [x28, #1304]",
++        "ldr x0, [x28, #2808]",
++        "br x0",
+         "uxth w20, w4",
+         "strh w20, [x28, #964]",
+         "ubfx w21, w20, #2, #1",
+@@ -2574,7 +2612,8 @@
+         "and w22, w21, #0xff000000",
+         "orr w20, w22, w20, lsr #16",
+         "bfi w20, w21, #16, #8",
+-        "str w20, [x28, #984]"
++        "str w20, [x28, #984]",
++        "add sp, sp, #0x20 (32)"
+       ]
+     },
+     "mov ds, ax": {
+diff --git a/unittests/InstructionCountCI/Primary_32Bit.json b/unittests/InstructionCountCI/Primary_32Bit.json
+index a78a3fee1..fa3fc503e 100644
+--- a/unittests/InstructionCountCI/Primary_32Bit.json
++++ b/unittests/InstructionCountCI/Primary_32Bit.json
+@@ -77,10 +77,44 @@
+       ]
+     },
+     "pop ss": {
+-      "ExpectedInstructionCount": 22,
++      "ExpectedInstructionCount": 56,
+       "Comment": "0x17",
+       "ExpectedArm64ASM": [
+-        "ldr w20, [x8], #4",
++        "ldr w20, [x8]",
++        "ubfx w21, w20, #2, #1",
++        "ubfx w22, w20, #3, #13",
++        "add x0, x28, x21, lsl #1",
++        "ldrh w23, [x0, #1204]",
++        "mov w12, #0x1",
++        "mov w13, #0x0",
++        "mrs x14, nzcv",
++        "cmp w22, w23",
++        "csel w15, w12, w13, hs",
++        "and w16, w20, #0xfffc",
++        "cmp w16, #0x0 (0)",
++        "csel w15, w12, w15, eq",
++        "and w20, w20, #0xfff8",
++        "cmp w22, w23",
++        "csel w20, w13, w20, hs",
++        "add x0, x28, x21, lsl #3",
++        "ldr x21, [x0, #1184]",
++        "ldr x20, [x21, w20, uxtw]",
++        "ubfx x20, x20, #43, #2",
++        "cmp w20, #0x3 (3)",
++        "csel w20, w12, w15, eq",
++        "msr nzcv, x14",
++        "cbz w20, #+0x28",
++        "mov w20, #0x10000",
++        "str w20, [x28, #24]",
++        "mov w20, #0x0",
++        "mov w0, #0xb01",
++        "movk w0, #0x800d, lsl #16",
++        "str x0, [x28, #1296]",
++        "str x20, [x28, #1304]",
++        "ldr x0, [x28, #2808]",
++        "br x0",
++        "ldr w20, [x8]",
++        "add w8, w8, #0x4 (4)",
+         "ldrb w21, [x28, #1016]",
+         "mov w22, #0x1",
+         "and w21, w21, #0x1",

@@ -1,0 +1,30 @@
+From 759f2d24f0051856a75de108e34b3b818da1e44e Mon Sep 17 00:00:00 2001
+From: Feifan He <feifan@codeweavers.com>
+Date: Thu, 26 Feb 2026 08:15:01 +0800
+Subject: [PATCH 11/28] winemac: Fix fullscreen letterboxing position.
+
+The origin (0,0) is at bottom-left corner.
+
+(cherry picked from commit acd908bfeb47fd11fff2ee4504adf95389b8b605)
+---
+ dlls/winemac.drv/cocoa_window.m | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index 3f2150bbaee..cd1e643d6ad 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -2524,10 +2524,10 @@ - (void) setMask:(CGRect)rect
+ 
+         /* top/bottom */
+         if (rect.origin.y > 0.0)
+-            CGPathAddRect(path, NULL, CGRectMake(0, 0, shapeLayer.bounds.size.width, rect.origin.y));
++            CGPathAddRect(path, NULL, CGRectMake(0, shapeLayer.bounds.size.height - rect.origin.y,
++                                                 shapeLayer.bounds.size.width, rect.origin.y));
+         if (rect.origin.y + rect.size.height < shapeLayer.bounds.size.height)
+-            CGPathAddRect(path, NULL, CGRectMake(0,
+-                                                 rect.origin.y + rect.size.height,
++            CGPathAddRect(path, NULL, CGRectMake(0, 0,
+                                                  shapeLayer.bounds.size.width,
+                                                  shapeLayer.bounds.size.height - (rect.origin.y + rect.size.height)));
+ 

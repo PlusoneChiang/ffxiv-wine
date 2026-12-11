@@ -1,0 +1,320 @@
+From ae1e94dafd232ad3efca6d2ffc47d080ef26c673 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Sun, 15 Nov 2026 00:22:42 +0400
+Subject: [PATCH 42/62] InvalidationTracker: Make an RWX range read-only when
+ the guest asks
+
+A range the guest made executable and read-only stayed in the RWX
+intervals, so a write to it was taken for SMC and made the page RWX
+again, where Windows raises an access violation. The range stayed
+because FEX could not tell the guest's PAGE_EXECUTE_READ from its own
+trap: VirtualProtect reported the trap as the old protection of a
+trapped page, and a guest restoring that protection after a patch
+expects the page to stay writable.
+
+- Before a guest protect or commit over RWX intervals, with the code
+  invalidation mutex held, FEX invalidates the range and makes its
+  pages writable again, so the syscall reports the guest's writable
+  protection (PAGE_READWRITE for a range DEP made executable) as the
+  old one instead of the trap.
+- A protect or commit of this process to an executable read-only
+  protection now takes the range out of the RWX intervals, except the
+  pages FEX has trapped since they entered them: VirtualQuery still
+  reports the trap for those, and a guest may restore what it reported.
+  Such a page stays writable for the guest, and the next protect
+  reports PAGE_EXECUTE_READWRITE as its old protection.
+- A protect of another process reaches FEX as a queued notification,
+  possibly after a write fault here made the page writable again, and
+  leaves the range in the RWX intervals as before.
+---
+ Source/Windows/ARM64EC/Module.cpp             | 17 ++++++--
+ Source/Windows/Common/InvalidationTracker.cpp | 40 +++++++++++++++++--
+ Source/Windows/Common/InvalidationTracker.h   |  9 +++++
+ Source/Windows/WOW64/Module.cpp               | 19 ++++++---
+ 4 files changed, 73 insertions(+), 12 deletions(-)
+
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 9f1ae1c16..63a3101f3 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -263,8 +263,9 @@ void ProcessCrossProcessWork() {
+ // doesn't call these hooks for FEX's own syscalls, as a compile runs in the syscall callback state, so no compile is
+ // waited for by the thread running it, and a suspend or termination of the thread waits for the end of the second one.
+ // That is not done for queued items: the other process doesn't wait for this one, so it can't be held off by a lock here.
++// Returns whether the first notification took the code invalidation mutex.
+ template<typename TakesCodeAwayFunc, typename WorkFunc>
+-void NotifyAroundSyscall(BOOL After, TakesCodeAwayFunc&& TakesCodeAway, WorkFunc&& Work) {
++bool NotifyAroundSyscall(BOOL After, TakesCodeAwayFunc&& TakesCodeAway, WorkFunc&& Work) {
+   auto* Thread = GetCPUArea().ThreadState();
+   auto* Data = Thread->FrontendPtr ? GetFrontendThreadData(Thread) : nullptr;
+   if (Data && Data->InCrossProcessWork) {
+@@ -272,7 +273,7 @@ void NotifyAroundSyscall(BOOL After, TakesCodeAwayFunc&& TakesCodeAway, WorkFunc
+       std::scoped_lock Lock(ThreadCreationMutex);
+       Work(false);
+     }
+-    return;
++    return false;
+   }
+ 
+   if (!After) {
+@@ -280,6 +281,7 @@ void NotifyAroundSyscall(BOOL After, TakesCodeAwayFunc&& TakesCodeAway, WorkFunc
+     if (Data && TakesCodeAway()) {
+       CTX->GetCodeInvalidationMutex().lock();
+       Data->HoldsCodeLock = true;
++      return true;
+     }
+   } else {
+     const bool CodeLockHeld = Data && std::exchange(Data->HoldsCodeLock, false);
+@@ -289,6 +291,7 @@ void NotifyAroundSyscall(BOOL After, TakesCodeAwayFunc&& TakesCodeAway, WorkFunc
+     }
+     ThreadCreationMutex.unlock();
+   }
++  return false;
+ }
+ 
+ bool IsEmulatorStackAddress(const ThreadCPUArea CPUArea, uint64_t Address) {
+@@ -1324,7 +1327,7 @@ void NotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL
+     return;
+   }
+ 
+-  NotifyAroundSyscall(
++  const bool CodeLockTaken = NotifyAroundSyscall(
+     After,
+     [&] { return InvalidationTracker->AllocTakesCodeAway(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Type, Prot); },
+     [&](bool CodeLockHeld) {
+@@ -1340,6 +1343,9 @@ void NotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL
+         InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Prot, CodeLockHeld);
+       }
+     });
++  if (CodeLockTaken) {
++    InvalidationTracker->UntrapForProtect(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
++  }
+ }
+ 
+ void NotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, NTSTATUS Status) {
+@@ -1361,7 +1367,7 @@ void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After,
+     return;
+   }
+ 
+-  NotifyAroundSyscall(
++  const bool CodeLockTaken = NotifyAroundSyscall(
+     After,
+     [&] { return InvalidationTracker->ProtectTakesCodeAway(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt); },
+     [&](bool CodeLockHeld) {
+@@ -1370,6 +1376,9 @@ void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After,
+                                                                 CodeLockHeld);
+       }
+     });
++  if (CodeLockTaken) {
++    InvalidationTracker->UntrapForProtect(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
++  }
+ }
+ 
+ NTSTATUS NotifyMapViewOfSection(void* Unk1, void* Address, void* Unk2, SIZE_T Size, ULONG AllocType, ULONG Prot) {
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index d4e1bc7fb..5bdcc1dfd 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -54,9 +54,8 @@ bool InvalidationTracker::ProtIsEffectivelyExecutable(ULONG Prot) const {
+ 
+ void InvalidationTracker::AddExecutableInterval(FEXCore::IntervalList<uint64_t>::Interval ProtInterval, ULONG Prot) {
+   XIntervals.Insert(ProtInterval);
+-  // A range made executable and read-only stays in RWXIntervals, so a write to it is still taken for SMC and made
+-  // writable. While FEX traps writes to a range, VirtualProtect and VirtualQuery report PAGE_EXECUTE_READ for it, so
+-  // a guest that saved that protection and restores it after patching still expects the range to be writable.
++  // Prot may be the protection of a trap, so a read-only one takes nothing out of RWXIntervals here, see
++  // HandleMemoryProtectionNotification
+   if (ProtIsWritable(Prot)) {
+     LogMan::Msg::DFmt("Add SMC interval: {:X} - {:X}", ProtInterval.Offset, ProtInterval.End);
+     RWXIntervals.Insert(ProtInterval);
+@@ -81,10 +80,26 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
+ 
+     if (ProtIsEffectivelyExecutable(Prot)) {
+       AddExecutableInterval(ProtInterval, Prot);
++      // Only a protect or commit of this process passes CodeLockHeld here. It holds ThreadCreationMutex from before its
++      // syscall, so no write fault made the range writable again since. A queued one of another process can come after
++      // such a fault, so it leaves the range in RWXIntervals.
++      if (!ProtIsWritable(Prot) && CodeLockHeld) {
++        // VirtualQuery reports PAGE_EXECUTE_READ for a page FEX trapped, so the guest may be restoring a protection it
++        // got there, which on Windows leaves the page writable. Only a page FEX never trapped is made read-only for it.
++        for (auto Begin = ProtInterval.Offset; Begin < ProtInterval.End;) {
++          const auto Query = TrappedIntervals.Query(Begin);
++          const auto End = Query.Size ? std::min<uint64_t>(ProtInterval.End, Begin + Query.Size) : ProtInterval.End;
++          if (!Query.Enclosed) {
++            RWXIntervals.Remove({Begin, End});
++          }
++          Begin = End;
++        }
++      }
+       return true;
+     } else if (XIntervals.Intersect(ProtInterval)) {
+       XIntervals.Remove(ProtInterval);
+       RWXIntervals.Remove(ProtInterval);
++      TrappedIntervals.Remove(ProtInterval);
+       if (DEPDisabled) {
+         DEPPromotedIntervals.Remove(ProtInterval);
+       }
+@@ -108,6 +123,10 @@ bool InvalidationTracker::ProtectTakesCodeAway(uint64_t Address, uint64_t Size,
+   }
+ 
+   std::shared_lock Lock(IntervalsLock);
++  // Trapped pages are made writable again before the syscall, see UntrapForProtect
++  if (RWXIntervals.Intersect({AlignedBase, AlignedEnd})) {
++    return true;
++  }
+   if (ProtIsEffectivelyExecutable(Prot)) {
+     return false;
+   }
+@@ -132,6 +151,14 @@ bool InvalidationTracker::ProtectTakesCodeAway(uint64_t Address, uint64_t Size,
+   return false;
+ }
+ 
++void InvalidationTracker::UntrapForProtect(uint64_t Address, uint64_t Size) {
++  const auto AlignedBase = Address & FEXCore::Utils::FEX_PAGE_MASK;
++  const auto AlignedEnd = (Address + Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
++  if (AlignedEnd > AlignedBase) {
++    ProtectRWXIntervalsInternal(AlignedBase, AlignedEnd - AlignedBase, true);
++  }
++}
++
+ bool InvalidationTracker::AllocTakesCodeAway(uint64_t Address, uint64_t Size, ULONG Type, ULONG Prot) {
+   // A reservation can only succeed on free memory, and MEM_RESET(_UNDO) leaves the protection alone.
+   return Address && (Type & MEM_COMMIT) && !(Type & (MEM_RESERVE | MEM_RESET | MEM_RESET_UNDO)) && ProtectTakesCodeAway(Address, Size, Prot);
+@@ -217,6 +244,7 @@ void InvalidationTracker::HandleProcessExecuteFlagsChange(ULONG Flags) {
+     for (const auto& Interval : DEPPromotedIntervals) {
+       XIntervals.Remove(Interval);
+       RWXIntervals.Remove(Interval);
++      TrappedIntervals.Remove(Interval);
+     }
+     DEPPromotedIntervals.Clear();
+   }
+@@ -294,6 +322,7 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
+     std::unique_lock Lock(IntervalsLock);
+     XIntervals.Remove({SectionBase, SectionBase + SectionSize});
+     RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
++    TrappedIntervals.Remove({SectionBase, SectionBase + SectionSize});
+     ForgetFetchFaultPages(SectionBase, SectionBase + SectionSize);
+     UnmappingSection = {SectionBase, SectionBase + SectionSize};
+   }
+@@ -336,6 +365,7 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
+     }
+     XIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+     RWXIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
++    TrappedIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+     ForgetFetchFaultPages(AlignedBase, AlignedBase + AlignedSize);
+   }
+ 
+@@ -686,6 +716,10 @@ bool InvalidationTracker::ProtectRWXIntervalsLocked(uint64_t Address, uint64_t S
+                                ForWriteLocked ? GetUntrapProt(ProtectBase) : GetTrapProt(ProtectBase), &TmpProt);
+       };
+       const auto ChunkEnd = std::min(End, Address + Query.Size);
++      if (!ForWriteLocked) {
++        std::scoped_lock TrappedLock(TrappedIntervalsLock);
++        TrappedIntervals.Insert({Address & FEXCore::Utils::FEX_PAGE_MASK, ChunkEnd});
++      }
+       if (ForWriteLocked || UntrackedWrites.empty()) {
+         Protect(Address, ChunkEnd);
+       } else {
+diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
+index 452ad0c80..05d838a08 100644
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -48,7 +48,11 @@ public:
+   // say what was executable when the compile asked. A compile running after the syscall but before the intervals are
+   // updated would also protect a page that just became writable, see ProtectRWXIntervalsInternal. Called with
+   // ThreadCreationMutex held, before the syscall, so with the arguments the syscall got, not the range it will use.
++  // Also true where the range has RWX intervals, for UntrapForProtect.
+   bool ProtectTakesCodeAway(uint64_t Address, uint64_t Size, ULONG Prot);
++  // Called after ProtectTakesCodeAway or AllocTakesCodeAway returned true, with the code invalidation mutex held. Makes
++  // the pages FEX trapped in the range writable again, so the syscall reports the guest's protection as the old one.
++  void UntrapForProtect(uint64_t Address, uint64_t Size);
+   // The same for an allocation syscall: a commit over existing memory sets the protection like a protect does
+   bool AllocTakesCodeAway(uint64_t Address, uint64_t Size, ULONG Type, ULONG Prot);
+   // The same for a free syscall, which takes code away where the range, or the allocation for a size of 0, is in the
+@@ -125,6 +129,11 @@ private:
+   FEXCore::IntervalList<uint64_t> DEPPromotedIntervals; // Protected by IntervalsLock
+   // Page aligned [begin, end) of each untracked write in progress, protected by IntervalsLock
+   fextl::vector<std::pair<uint64_t, uint64_t>> UntrackedWrites;
++  // The parts of RWXIntervals FEX trapped since they entered it, see HandleMemoryProtectionNotification. Changed with
++  // IntervalsLock held exclusively, or held shared and TrappedIntervalsLock held, and read with IntervalsLock held
++  // exclusively.
++  FEXCore::IntervalList<uint64_t> TrappedIntervals;
++  std::mutex TrappedIntervalsLock;
+   // [begin, end) of the section between its InvalidateContainingSection and FinishSectionUnmap, and whether a compile
+   // asked about it meanwhile, protected by IntervalsLock
+   std::pair<uint64_t, uint64_t> UnmappingSection {};
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 31f65a920..a83cb2cb7 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -337,16 +337,17 @@ void ProcessCrossProcessWork() {
+ // first notification to the end of Work, which gets true for that, see InvalidationTracker::ProtectTakesCodeAway. wow64
+ // only calls these hooks from its syscall thunks and FEX calls ntdll directly, so no compile is waited for by the thread
+ // running it, and a suspend or termination of the thread waits for the end of the second one. That is not done for queued
+-// items: the other process doesn't wait for this one, so it can't be held off by a lock here.
++// items: the other process doesn't wait for this one, so it can't be held off by a lock here. Returns whether the first
++// notification took the code invalidation mutex.
+ template<typename TakesCodeAwayFunc, typename WorkFunc>
+-void NotifyAroundSyscall(BOOL After, TakesCodeAwayFunc&& TakesCodeAway, WorkFunc&& Work) {
++bool NotifyAroundSyscall(BOOL After, TakesCodeAwayFunc&& TakesCodeAway, WorkFunc&& Work) {
+   auto* Data = GetCurrentFrontendThreadData();
+   if (Data && Data->InCrossProcessWork) {
+     if (After) {
+       std::scoped_lock Lock(ThreadCreationMutex);
+       Work(false);
+     }
+-    return;
++    return false;
+   }
+ 
+   if (!After) {
+@@ -357,6 +358,7 @@ void NotifyAroundSyscall(BOOL After, TakesCodeAwayFunc&& TakesCodeAway, WorkFunc
+     if (Data && TakesCodeAway()) {
+       CTX->GetCodeInvalidationMutex().lock();
+       Data->HoldsCodeLock = true;
++      return true;
+     }
+   } else {
+     const bool CodeLockHeld = Data && std::exchange(Data->HoldsCodeLock, false);
+@@ -369,6 +371,7 @@ void NotifyAroundSyscall(BOOL After, TakesCodeAwayFunc&& TakesCodeAway, WorkFunc
+       LeaveSyscallCallback(std::exchange(Data->NotifyEnteredSyscallCallback, false));
+     }
+   }
++  return false;
+ }
+ 
+ uint64_t GetWowTEB(void* TEB) {
+@@ -1471,7 +1474,7 @@ void BTCpuNotifyMemoryDirty(void* Address, SIZE_T Size) {
+ }
+ 
+ void BTCpuNotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL After, ULONG Status) {
+-  NotifyAroundSyscall(
++  const bool CodeLockTaken = NotifyAroundSyscall(
+     After,
+     [&] { return InvalidationTracker->AllocTakesCodeAway(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Type, Prot); },
+     [&](bool CodeLockHeld) {
+@@ -1487,10 +1490,13 @@ void BTCpuNotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot,
+         InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Prot, CodeLockHeld);
+       }
+     });
++  if (CodeLockTaken) {
++    InvalidationTracker->UntrapForProtect(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
++  }
+ }
+ 
+ void BTCpuNotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After, ULONG Status) {
+-  NotifyAroundSyscall(
++  const bool CodeLockTaken = NotifyAroundSyscall(
+     After,
+     [&] { return InvalidationTracker->ProtectTakesCodeAway(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt); },
+     [&](bool CodeLockHeld) {
+@@ -1499,6 +1505,9 @@ void BTCpuNotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL Af
+                                                                 CodeLockHeld);
+       }
+     });
++  if (CodeLockTaken) {
++    InvalidationTracker->UntrapForProtect(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
++  }
+ }
+ 
+ void BTCpuNotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, ULONG Status) {

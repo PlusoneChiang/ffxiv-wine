@@ -1,0 +1,149 @@
+From e05e4e56c2bc5c797b2ff8c67160264ca766a203 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Mon, 16 Nov 2026 12:28:57 +0400
+Subject: [PATCH 49/62] FEXCore: Keep locals out of the preserve_all frames of
+ eight F80 fallbacks
+
+clang for Windows ARM64 and ARM64EC can give a local of a preserve_all
+function the stack slot where its prologue saves a callee-saved
+register, and the epilogue then loads the local into that register
+(llvm/llvm-project#242966). The F80 fallbacks for FSIN, FCOS, FPTAN,
+FPATAN, F2XM1, the compares, FYL2X and FYL2XP1 hit it with
+ScopedSoftFloatState's Frame member: at full x87 precision they
+returned with the CpuStateFrame pointer in x27 (guest RBX in ARM64EC) or
+x19 (guest R12 in ARM64EC, an allocatable register under WOW64).
+
+Each of these handlers is now a preserve_all wrapper that only forwards
+its arguments to a normal-ABI Impl, which it must not inline. The
+wrapper has no locals, so nothing can share a save slot, and Impl's
+frame follows the plain AAPCS layout. The JIT's calls and every other
+fallback stay as they were. Drop the wrappers once llvm-mingw has the
+fix for that issue.
+---
+ .../Core/Interpreter/Fallbacks/F80Fallbacks.h | 43 +++++++++++++++++++
+ 1 file changed, 43 insertions(+)
+
+diff --git a/FEXCore/Source/Interface/Core/Interpreter/Fallbacks/F80Fallbacks.h b/FEXCore/Source/Interface/Core/Interpreter/Fallbacks/F80Fallbacks.h
+index 5c0e656c4..6492dc164 100644
+--- a/FEXCore/Source/Interface/Core/Interpreter/Fallbacks/F80Fallbacks.h
++++ b/FEXCore/Source/Interface/Core/Interpreter/Fallbacks/F80Fallbacks.h
+@@ -81,9 +81,17 @@ struct OpHandlers<IR::OP_F80CVTTO> {
+   }
+ };
+ 
++// clang for Windows ARM64 and ARM64EC can give a local of a preserve_all function the save slot of a callee-saved
++// register, and the epilogue then loads the local into that register (llvm/llvm-project#242966). In these handlers
++// the local was ScopedSoftFloatState's Frame, which ended up in guest RBX or R12. Each of them is a preserve_all
++// wrapper without locals around a normal-ABI Impl, which it must not inline.
+ template<>
+ struct OpHandlers<IR::OP_F80CMP> {
+   FEXCORE_PRESERVE_ALL_ATTR static uint64_t handle(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
++    return Impl(FCW, Src1, Src2, Frame);
++  }
++
++  [[gnu::noinline]] static uint64_t Impl(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
+     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+     ScopedSoftFloatState State {FCW, Frame};
+ 
+@@ -187,18 +195,28 @@ struct OpHandlers<IR::OP_F80ROUND> {
+   }
+ };
+ 
++// See OpHandlers<IR::OP_F80CMP>.
+ template<>
+ struct OpHandlers<IR::OP_F80F2XM1> {
+   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
++    return Impl(FCW, Src1, Frame);
++  }
++
++  [[gnu::noinline]] static VectorRegType Impl(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
+     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+     ScopedSoftFloatState State {FCW, Frame, true};
+     return X80SoftFloat::F2XM1(&State.State, Src1);
+   }
+ };
+ 
++// See OpHandlers<IR::OP_F80CMP>.
+ template<>
+ struct OpHandlers<IR::OP_F80TAN> {
+   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
++    return Impl(FCW, Src1, Frame);
++  }
++
++  [[gnu::noinline]] static VectorRegType Impl(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
+     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+     ScopedSoftFloatState State {FCW, Frame, true};
+     return X80SoftFloat::FTAN(&State.State, Src1);
+@@ -214,18 +232,28 @@ struct OpHandlers<IR::OP_F80SQRT> {
+   }
+ };
+ 
++// See OpHandlers<IR::OP_F80CMP>.
+ template<>
+ struct OpHandlers<IR::OP_F80SIN> {
+   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
++    return Impl(FCW, Src1, Frame);
++  }
++
++  [[gnu::noinline]] static VectorRegType Impl(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
+     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+     ScopedSoftFloatState State {FCW, Frame, true};
+     return X80SoftFloat::FSIN(&State.State, Src1);
+   }
+ };
+ 
++// See OpHandlers<IR::OP_F80CMP>.
+ template<>
+ struct OpHandlers<IR::OP_F80COS> {
+   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
++    return Impl(FCW, Src1, Frame);
++  }
++
++  [[gnu::noinline]] static VectorRegType Impl(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
+     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+     ScopedSoftFloatState State {FCW, Frame, true};
+     return X80SoftFloat::FCOS(&State.State, Src1);
+@@ -293,18 +321,28 @@ struct OpHandlers<IR::OP_F80DIV> {
+   }
+ };
+ 
++// See OpHandlers<IR::OP_F80CMP>.
+ template<>
+ struct OpHandlers<IR::OP_F80FYL2X> {
+   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
++    return Impl(FCW, Src1, Src2, Frame);
++  }
++
++  [[gnu::noinline]] static VectorRegType Impl(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
+     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+     ScopedSoftFloatState State {FCW, Frame, true};
+     return X80SoftFloat::FYL2X(&State.State, Src1, Src2);
+   }
+ };
+ 
++// See OpHandlers<IR::OP_F80CMP>.
+ template<>
+ struct OpHandlers<IR::OP_F80FYL2XP1> {
+   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
++    return Impl(FCW, Src1, Src2, Frame);
++  }
++
++  [[gnu::noinline]] static VectorRegType Impl(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
+     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+     ScopedSoftFloatState State {FCW, Frame, true};
+     const X80SoftFloat One {&State.State, 1.0};
+@@ -312,9 +350,14 @@ struct OpHandlers<IR::OP_F80FYL2XP1> {
+   }
+ };
+ 
++// See OpHandlers<IR::OP_F80CMP>.
+ template<>
+ struct OpHandlers<IR::OP_F80ATAN> {
+   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
++    return Impl(FCW, Src1, Src2, Frame);
++  }
++
++  [[gnu::noinline]] static VectorRegType Impl(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
+     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+     ScopedSoftFloatState State {FCW, Frame, true};
+     return X80SoftFloat::FATAN(&State.State, Src1, Src2);

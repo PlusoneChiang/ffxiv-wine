@@ -1,0 +1,57 @@
+From 85be79f8fa6f8ad65b8e4518bf3ff0db36d979f1 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Fri, 23 Oct 2026 15:29:54 +0800
+Subject: [PATCH 17/62] Windows/ARM64EC: Leave a breakpoint's RIP after the
+ INT3 for a debugger
+
+FEX moved RIP back by one for EXCEPTION_BREAKPOINT before raising the
+exception, so that the handlers see it on the INT3. With a debugger
+attached, the debugger got the same context: it saw RIP one byte short
+of where x64 Windows reports it and continued there, in the middle of
+the instruction. Wine's ntdll exception test then loops on access
+violations in test_debugger.
+
+Only move RIP back when the kernel will not report the exception to a
+debugger. With one, raise the exception with RIP after the instruction;
+the kernel moves it back for the handlers once the debugger passes the
+exception on, which Wine does on ARM64EC with "ntdll: Back up Rip of x64
+breakpoints after the debugger saw them on ARM64EC." on our Wine branch.
+Without that Wine change, the handlers see RIP one byte late under a
+debugger.
+
+The kernel reports the exception when the PEB's BeingDebugged is set and
+a debug object is attached, so test the same: BeingDebugged first, which
+spares the query of the debug port in the usual case without a
+debugger, then ProcessDebugPort. A debugger that clears BeingDebugged to
+hide itself then gets no report, and the handlers still see RIP on the
+INT3. Both are read a few microseconds before the kernel reads them; a
+debugger attaching or detaching in between gets the exception with RIP
+one byte off, as it would with any emulator that decides this before
+raising.
+---
+ Source/Windows/ARM64EC/Module.cpp | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 7cc2a1d34..cb36a40e7 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -761,8 +761,16 @@ static void RaiseException(FEXCore::Core::InternalThreadState* Thread, const EXC
+   if (GuestRec.ExceptionCode == EXCEPTION_SINGLE_STEP) {
+     GuestContext.Cpsr &= ~(1 << 21); // PSTATE.SS
+   } else if (GuestRec.ExceptionCode == EXCEPTION_BREAKPOINT) {
+-    // INT3 will set RIP to the instruction following it, undo this (any edge cases with multibyte instructions that trigger breakpoints are bugs present in Windows also)
+-    GuestContext.Pc -= 1;
++    // INT3 will set RIP to the instruction following it, and the handlers expect it on the INT3 (any edge cases with
++    // multibyte instructions that trigger breakpoints are bugs present in Windows also). A debugger expects it after
++    // the INT3, as on x64, so when the kernel reports the exception to one, leave it there: the kernel moves it back
++    // once the debugger passes the exception on to the handlers. The kernel only reports it with BeingDebugged set
++    // and a debug object attached, so test the same, the PEB flag first, which spares the query without a debugger.
++    const bool BeingDebugged = reinterpret_cast<__TEB*>(NtCurrentTeb())->Peb->BeingDebugged;
++    ULONG_PTR DebugPort {};
++    if (!BeingDebugged || NtQueryInformationProcess(NtCurrentProcess(), ProcessDebugPort, &DebugPort, sizeof(DebugPort), nullptr) || !DebugPort) {
++      GuestContext.Pc -= 1;
++    }
+   }
+ 
+   NtRaiseExceptionNative(&GuestRec, &GuestContext, FirstChance);

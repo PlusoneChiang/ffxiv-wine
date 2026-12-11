@@ -1,0 +1,679 @@
+From 4ddbd6638e2bb4cfc6f9abab897aa9b566b63c89 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Sun, 15 Nov 2026 00:27:07 +0400
+Subject: [PATCH 44/62] FEXCore, Windows: Stop a compile at guest code that
+ goes away
+
+Another process can take a page away while a compile reads it, as its
+protect doesn't wait for the code invalidation mutex the compile holds
+shared. The read then faulted in the decoder, no handler took the fault,
+and wow64 passed it to the guest past the compile, which left the mutex
+held: the next invalidation waited forever.
+
+The decoder, the CRC of full SMC checks and WritableCodeUnchanged now
+read guest code through FaultSafeCopy. The exception handlers resume a
+fault in it at its end as their first step, which takes only
+IntervalsLock. The decoder copies each instruction's bytes once per page
+and treats bytes it couldn't copy as outside the executable ranges, so
+the block raises the fetch fault there when the guest runs it. The fault
+takes a new generation for the page, as a compile that stops at a page
+does, so HandleFetchFault runs the instruction again if the page is back.
+The CRC and WritableCodeUnchanged count unreadable bytes as changed.
+
+The disk cache reads guest code through FaultSafeCopy as well: the
+lookup's code key and its copy of an entry's code, which the hash, the
+relocations of a hit and the check of a hit in writable memory use, and
+the store's copy. Code that can't be read is a miss and isn't stored,
+and the compile then stops at it. A block with a full SMC check that
+couldn't read its code isn't stored either, even when the code is back
+by the store: that check always reports a change, so every hit would run
+the block to it, drop the block and compile from there.
+
+A read that uses up a guard reads again, as the guard is gone, and the
+guest doesn't get that guard's exception. The disassembly under
+FEX_X86DISASSEMBLE still reads guest code directly.
+---
+ FEXCore/Source/Interface/Context/Context.h    |  3 ++
+ FEXCore/Source/Interface/Core/CodeCache.cpp   |  5 +-
+ FEXCore/Source/Interface/Core/Core.cpp        | 31 ++++++++----
+ FEXCore/Source/Interface/Core/DiskCache.cpp   | 49 ++++++++++++++----
+ FEXCore/Source/Interface/Core/DiskCache.h     |  3 +-
+ FEXCore/Source/Interface/Core/Frontend.cpp    | 50 +++++++++++++++++--
+ FEXCore/Source/Interface/Core/Frontend.h      |  8 +++
+ FEXCore/Source/Utils/ArchHelpers/Arm64.cpp    | 44 ++++++++++++++++
+ .../Source/Utils/ArchHelpers/Arm64_stubs.cpp  | 10 ++++
+ .../include/FEXCore/Utils/ArchHelpers/Arm64.h | 18 +++++++
+ Source/Windows/ARM64EC/Module.cpp             |  9 ++++
+ Source/Windows/Common/Exception.h             | 25 ++++++++++
+ Source/Windows/Common/InvalidationTracker.cpp |  5 ++
+ Source/Windows/Common/InvalidationTracker.h   |  4 ++
+ Source/Windows/WOW64/Module.cpp               |  4 ++
+ 15 files changed, 243 insertions(+), 25 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 45ea31aef..89b3939eb 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -423,6 +423,8 @@ public:
+     uint64_t StartAddr;
+     uint64_t Length;
+     bool NeedsAddGuestCodeRanges;
++    // A full SMC check couldn't read its instruction and always reports a change, so the block drops itself there
++    bool HasConstantCodeCheck;
+   };
+   [[nodiscard]]
+   GenerateIRResult GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, bool ExtendedDebugInfo, uint64_t MaxInst);
+@@ -433,6 +435,7 @@ public:
+     uint64_t StartAddr;
+     uint64_t Length;
+     bool NeedsAddGuestCodeRanges;
++    bool HasConstantCodeCheck;
+   };
+   [[nodiscard]]
+   CompileCodeResult CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst = 0);
+diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
+index 67ee973e8..6aa890a08 100644
+--- a/FEXCore/Source/Interface/Core/CodeCache.cpp
++++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
+@@ -432,7 +432,8 @@ void CodeCache::Validate(const ExecutableFileSectionInfo& Section, fextl::set<ui
+       .subspan(0, CachedCode.size_bytes());
+ 
+   while (!GuestBlocks.empty()) {
+-    auto [CompiledBlocks, _, _2, _3, _4] = ValidationCTX->CompileCode(ValidationThread.get(), *GuestBlocks.begin(), 0 /* TODO: Set MaxInst? */);
++    auto [CompiledBlocks, _, _2, _3, _4, _5] =
++      ValidationCTX->CompileCode(ValidationThread.get(), *GuestBlocks.begin(), 0 /* TODO: Set MaxInst? */);
+     for (auto& Entry : CompiledBlocks.EntryPoints) {
+       GuestBlocks.erase(Entry.first);
+     }
+@@ -476,7 +477,7 @@ void CodeCache::Validate(const ExecutableFileSectionInfo& Section, fextl::set<ui
+ 
+         if (i == 1) {
+           if (tail->RIP >= Section.BeginVA && tail->RIP < Section.EndVA) {
+-            auto [IRView, TotalInstructions, TotalInstructionsLength, StartAddr, Length, _] =
++            auto [IRView, TotalInstructions, TotalInstructionsLength, StartAddr, Length, _, _2] =
+               ValidationCTX->GenerateIR(ValidationThread.get(), tail->RIP, false, FEXCore::Config::Get_MAXINST());
+             fextl::ostringstream ss;
+             FEXCore::IR::Dump(&ss, &*IRView);
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 50d33ac7d..b3c8e1dc5 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -44,6 +44,7 @@ $end_info$
+ #include <FEXCore/HLE/SyscallHandler.h>
+ #include <FEXCore/HLE/SourcecodeResolver.h>
+ #include <FEXCore/Utils/Allocator.h>
++#include <FEXCore/Utils/ArchHelpers/Arm64.h>
+ #include <FEXCore/Utils/Event.h>
+ #include <FEXCore/Utils/File.h>
+ #include <FEXCore/Utils/LogManager.h>
+@@ -532,6 +533,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+   uint64_t TotalInstructionsLength {0};
+ 
+   bool HasCustomIR {};
++  bool HasConstantCodeCheck {};
+ 
+   bool WantsDiskCachePatching = DiskCache.IsReadingDiskCache() || DiskCache.IsWritingDiskCache();
+ 
+@@ -655,11 +657,20 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+           auto ExistingCodePtr = reinterpret_cast<uint8_t*>(Block.Entry + BlockInstructionsLength);
+           auto InstAddressReg = Thread->OpDispatcher->_EntrypointOffset(GPRSize, InstAddress - GuestRIP);
+ 
+-          auto Value = FEXCore::Utils::crc32(ExistingCodePtr, DecodedInfo->InstSize);
+-          auto CRC = WantsDiskCachePatching ?
+-                       Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, (int64_t)ExistingCodePtr, DecodedInfo->InstSize) :
+-                       Thread->OpDispatcher->Constant(Value);
+-          auto CodeChanged = Thread->OpDispatcher->_ValidateCode(CRC, InstAddressReg, DecodedInfo->InstSize);
++          // Fault-safe, as the decoder's reads are, see Decoder::FetchInstBytes. Bytes that went away since the decoder
++          // read them count as changed, so the block drops itself here, and the next compile stops at them.
++          std::array<uint8_t, 16> Code;
++          IR::Ref CodeChanged {};
++          if (FEXCore::ArchHelpers::Arm64::FaultSafeCopy(Code.data(), ExistingCodePtr, DecodedInfo->InstSize) == DecodedInfo->InstSize) {
++            auto Value = FEXCore::Utils::crc32(Code.data(), DecodedInfo->InstSize);
++            auto CRC = WantsDiskCachePatching ?
++                         Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, (int64_t)ExistingCodePtr, DecodedInfo->InstSize) :
++                         Thread->OpDispatcher->Constant(Value);
++            CodeChanged = Thread->OpDispatcher->_ValidateCode(CRC, InstAddressReg, DecodedInfo->InstSize);
++          } else {
++            CodeChanged = Thread->OpDispatcher->Constant(1);
++            HasConstantCodeCheck = true;
++          }
+ 
+           auto InvalidateCodeCond = Thread->OpDispatcher->CondJump(CodeChanged);
+ 
+@@ -803,6 +814,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+     .StartAddr = Thread->FrontendDecoder->DecodedMinAddress,
+     .Length = Thread->FrontendDecoder->DecodedMaxAddress - Thread->FrontendDecoder->DecodedMinAddress,
+     .NeedsAddGuestCodeRanges = !HasCustomIR,
++    .HasConstantCodeCheck = HasConstantCodeCheck,
+   };
+ }
+ 
+@@ -816,7 +828,7 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
+   }
+ 
+   // Generate IR + Meta Info
+-  auto [IRView, TotalInstructions, TotalInstructionsLength, StartAddr, Length, NeedsAddGuestCodeRanges] =
++  auto [IRView, TotalInstructions, TotalInstructionsLength, StartAddr, Length, NeedsAddGuestCodeRanges, HasConstantCodeCheck] =
+     GenerateIR(Thread, GuestRIP, Config.GDBSymbols() || Config.ExtendedDebugInfo(), MaxInst);
+   if (!IRView) {
+     Thread->FrontendDecoder->ValidateDisownedOrFree();
+@@ -862,6 +874,7 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
+     .StartAddr = StartAddr,
+     .Length = Length,
+     .NeedsAddGuestCodeRanges = NeedsAddGuestCodeRanges,
++    .HasConstantCodeCheck = HasConstantCodeCheck,
+   };
+ }
+ 
+@@ -961,7 +974,7 @@ ContextImpl::TryCompileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_
+   // Accumulate a JIT count now, as even if another thread raced us, it should count as a compile.
+   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITCount, 1);
+ 
+-  auto [CompiledCode, DebugData, StartAddr, Length, NeedsAddGuestCodeRanges] = CompileCode(Thread, GuestRIP, MaxInst);
++  auto [CompiledCode, DebugData, StartAddr, Length, NeedsAddGuestCodeRanges, HasConstantCodeCheck] = CompileCode(Thread, GuestRIP, MaxInst);
+   auto CodePtr = CompiledCode.EntryPoints[GuestRIP];
+   if (CodePtr == nullptr) {
+     return 0;
+@@ -1058,7 +1071,7 @@ ContextImpl::TryCompileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_
+       std::span<const uint8_t> GuestCode = {reinterpret_cast<const uint8_t*>(StartAddr), Length};
+       const Frontend::Decoder::DecodedBlockInformation* BlockInfo =
+         NeedsAddGuestCodeRanges ? Thread->FrontendDecoder->GetDecodedBlockInfo() : nullptr;
+-      DiskCache.Store(Thread, Region, GuestRIP, *DiskCacheGuestCodeKey, GuestCode, CompiledCode, Relocations, BlockInfo);
++      DiskCache.Store(Thread, Region, GuestRIP, *DiskCacheGuestCodeKey, GuestCode, CompiledCode, Relocations, BlockInfo, HasConstantCodeCheck);
+     }
+ 
+     if (CodeMapWriter && Region && Region->FileStartVA != 0) {
+@@ -1092,7 +1105,7 @@ uintptr_t ContextImpl::CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, ui
+   auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
+ 
+   Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, 1);
+-  auto [CompiledCode, DebugData, StartAddr, Length, _] = CompileCode(Thread, GuestRIP, 1);
++  auto [CompiledCode, DebugData, StartAddr, Length, _, _2] = CompileCode(Thread, GuestRIP, 1);
+   auto CodePtr = CompiledCode.EntryPoints[GuestRIP];
+   if (CodePtr == nullptr) {
+     return 0;
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.cpp b/FEXCore/Source/Interface/Core/DiskCache.cpp
+index c12cccd59..8cec62e4e 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.cpp
++++ b/FEXCore/Source/Interface/Core/DiskCache.cpp
+@@ -11,6 +11,7 @@
+ #include <FEXCore/fextl/memory.h>
+ #include <FEXCore/fextl/string.h>
+ #include <FEXCore/HLE/SyscallHandler.h>
++#include <FEXCore/Utils/ArchHelpers/Arm64.h>
+ #include <FEXCore/Utils/File.h>
+ #include <FEXCore/Utils/FileUtils.h>
+ #include <FEXCore/Utils/LogManager.h>
+@@ -566,6 +567,13 @@ namespace DiskCache {
+     }
+   };
+ 
++  // Another process can take guest code away at any moment, as it doesn't wait for the code invalidation mutex the
++  // compile holds, so the cache reads it as the decoder does, see Decoder::FetchInstBytes. Code that can't be read is a
++  // miss and isn't stored, and the compile then stops at it.
++  static bool CopyGuestCode(void* Dst, uint64_t Src, uint64_t Size) {
++    return FEXCore::ArchHelpers::Arm64::FaultSafeCopy(Dst, reinterpret_cast<const void*>(Src), Size) == Size;
++  }
++
+   std::optional<CodeHitData> DiskCache::Lookup(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region,
+                                                uint64_t GuestRIP, std::optional<uint64_t>& GuestCodeKey) {
+     if (!IsReadingDiskCache() || Paused.load(std::memory_order_acquire)) {
+@@ -586,6 +594,15 @@ namespace DiskCache {
+ 
+       XXH3_state_t HashState;
+       XXH3_64bits_reset(&HashState);
++      fextl::vector<uint8_t> GuestBytes;
++      auto HashGuestCode = [&](uint64_t Start, uint64_t Size) {
++        GuestBytes.resize(Size);
++        if (!CopyGuestCode(GuestBytes.data(), Start, Size)) {
++          return false;
++        }
++        XXH3_64bits_update(&HashState, GuestBytes.data(), Size);
++        return true;
++      };
+       for (auto& SubBlock : BlockInfo->Blocks) {
+         if (SubBlock.BlockStatus != Frontend::Decoder::DecodedBlockStatus::SUCCESS) {
+           return std::nullopt;
+@@ -593,11 +610,13 @@ namespace DiskCache {
+         uint64_t HashStart = SubBlock.Entry;
+         // skip over masked in-block data and data/etc gaps between blocks
+         for (auto& DataMask : SubBlock.DataMasks) {
+-          XXH3_64bits_update(&HashState, reinterpret_cast<const uint8_t*>(HashStart), DataMask.FieldAddress - HashStart);
++          if (!HashGuestCode(HashStart, DataMask.FieldAddress - HashStart)) {
++            return std::nullopt;
++          }
+           HashStart = DataMask.FieldAddress + DataMask.ValueSize;
+         }
+-        if (HashStart != SubBlock.Entry + SubBlock.Size) {
+-          XXH3_64bits_update(&HashState, reinterpret_cast<const uint8_t*>(HashStart), SubBlock.Size - (HashStart - SubBlock.Entry));
++        if (HashStart != SubBlock.Entry + SubBlock.Size && !HashGuestCode(HashStart, SubBlock.Size - (HashStart - SubBlock.Entry))) {
++          return std::nullopt;
+         }
+       }
+       GuestCodeKey = XXH3_64bits_digest(&HashState);
+@@ -722,7 +741,9 @@ namespace DiskCache {
+         // only renew the hash if the candidate footprint is different than previous
+         if (FirstHash || LastFootprintHashed != CurrentFootprint || LiveGuestCode.size() != Entry.GuestSize) {
+           LiveGuestCode.resize(Entry.GuestSize);
+-          memcpy(LiveGuestCode.data(), reinterpret_cast<const void*>(GuestRIP), Entry.GuestSize);
++          if (!CopyGuestCode(LiveGuestCode.data(), GuestRIP, Entry.GuestSize)) {
++            return std::nullopt;
++          }
+           XXH3_state_t HashState;
+           XXH3_128bits_reset(&HashState);
+           for (uint32_t i = 0; i < Entry.GuestExtents.size(); i += 2) {
+@@ -885,7 +906,8 @@ namespace DiskCache {
+   }
+ 
+   bool DiskCache::GuestCodeUnchanged(uint64_t GuestRIP, const CodeHitData& Hit) const {
+-    return memcmp(reinterpret_cast<const void*>(GuestRIP), Hit.GuestCode.data(), Hit.GuestCode.size()) == 0;
++    fextl::vector<uint8_t> GuestCode(Hit.GuestCode.size());
++    return CopyGuestCode(GuestCode.data(), GuestRIP, GuestCode.size()) && GuestCode == Hit.GuestCode;
+   }
+ 
+   void DiskCache::Validate(uint64_t GuestCodeKey, const CodeHitData& Hit, const CPU::CPUBackend::CompiledCode& CompiledCode,
+@@ -1007,13 +1029,20 @@ namespace DiskCache {
+ 
+   bool DiskCache::Store(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP,
+                         uint64_t GuestCodeKey, std::span<const uint8_t> GuestCode, const CPU::CPUBackend::CompiledCode& CompiledCode,
+-                        std::span<const FEXCore::CPU::Relocation> Relocations, const Frontend::Decoder::DecodedBlockInformation* DecodedBlockInfo) {
++                        std::span<const FEXCore::CPU::Relocation> Relocations,
++                        const Frontend::Decoder::DecodedBlockInformation* DecodedBlockInfo, bool HasConstantCodeCheck) {
+     if (!IsWritingDiskCache() || Paused.load(std::memory_order_acquire)) {
+       return false;
+     }
+     if (!DecodedBlockInfo) {
+       return false;
+     }
++    // The check reports a change on every run, also once the code is readable again, so each hit would run the block
++    // to the check, drop it there and compile from it. Without an entry, the next compile reads the code again.
++    if (HasConstantCodeCheck) {
++      LogMan::Msg::IFmt("DiskCache: not storing the block at {:#x}, a full SMC check couldn't read its code", GuestRIP);
++      return false;
++    }
+     // check for any reloc targets outside of our jurisdiction
+     // todo what are they exactly? caching those blocks is great when it works, so need to figure this out and make finer-grained if we can
+     if (RelocationFilter && Region) {
+@@ -1200,11 +1229,15 @@ namespace DiskCache {
+     //     LogMan::Msg::IFmt("extent {} {}", ExactGuestCodeExtents[i], ExactGuestCodeExtents[i]+ExactGuestCodeExtents[i+1]);
+     //   }
+     // }
++    uint8_t* GuestCodeCopy = BlobData + GuestCodeOffset;
++    if (!CopyGuestCode(GuestCodeCopy, reinterpret_cast<uint64_t>(GuestCode.data()), GuestCode.size())) {
++      return false;
++    }
+     {
+       XXH3_state_t HashState;
+       XXH3_128bits_reset(&HashState);
+       for (uint32_t i = 0; i < ExactGuestCodeExtents.size(); i += 2) {
+-        XXH3_128bits_update(&HashState, GuestCode.data() + ExactGuestCodeExtents[i], ExactGuestCodeExtents[i + 1]);
++        XXH3_128bits_update(&HashState, GuestCodeCopy + ExactGuestCodeExtents[i], ExactGuestCodeExtents[i + 1]);
+       }
+       Header.GuestHash = XXH3_128bits_digest(&HashState);
+     }
+@@ -1248,8 +1281,6 @@ namespace DiskCache {
+       }
+     }
+ 
+-    memcpy(BlobData + GuestCodeOffset, GuestCode.data(), GuestCode.size());
+-
+     MesaFOZ::foz_payload_key Key = {};
+     {
+       XXH3_state_t HashState;
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index f1ef52d95..f7981c988 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -202,7 +202,8 @@ namespace DiskCache {
+                   std::optional<ExecutableFileSectionInfo> Region);
+     bool Store(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP, uint64_t GuestCodeKey,
+                std::span<const uint8_t> GuestCode, const CPU::CPUBackend::CompiledCode& CompiledCode,
+-               std::span<const FEXCore::CPU::Relocation> Relocations, const Frontend::Decoder::DecodedBlockInformation* DecodedBlockInfo);
++               std::span<const FEXCore::CPU::Relocation> Relocations, const Frontend::Decoder::DecodedBlockInformation* DecodedBlockInfo,
++               bool HasConstantCodeCheck);
+     // Whether the guest's code at GuestRIP is still Hit.GuestCode, for a hit in writable memory once its pages are
+     // trapped, as Decoder::WritableCodeUnchanged does for a compile
+     bool GuestCodeUnchanged(uint64_t GuestRIP, const CodeHitData& Hit) const;
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 03e1a175c..ccabd5746 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -20,6 +20,7 @@ $end_info$
+ #include <FEXCore/Core/X86Enums.h>
+ #include <FEXCore/HLE/SyscallHandler.h>
+ #include <FEXCore/Utils/Allocator.h>
++#include <FEXCore/Utils/ArchHelpers/Arm64.h>
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/Profiler.h>
+ #include <FEXCore/Utils/Telemetry.h>
+@@ -154,10 +155,41 @@ uint8_t Decoder::ReadByte() {
+   return *Byte;
+ }
+ 
++// Returns how many of the Size bytes at Offset into the current instruction are in InstBytes, copying them from the
++// guest's memory on the first call for the instruction or the page. The intervals say what was executable when the
++// decoder asked, but another process can take the page away at any moment, as it doesn't wait for the code
++// invalidation mutex this compile holds. So the copy is fault-safe: a fault stops it, and the bytes from there on can't
++// be fetched, as outside the executable ranges. Only bytes CheckRangeExecutable passed are asked for, and a copy stops
++// at the end of their page: the next one can be a guard page, which a read would use up. So each copy starts at the
++// instruction or at a page, and its bytes are used only once it returns.
++uint8_t Decoder::FetchInstBytes(uint8_t Offset, uint8_t Size) {
++  const uint8_t* Start = InstStream.AdjustedInstStream;
++  if (Start != InstBytesStart) {
++    InstBytesStart = Start;
++    InstBytesSize = 0;
++    InstBytesFaulted = false;
++  }
++
++  const size_t End = std::min<size_t>(size_t {Offset} + Size, InstBytes.size());
++  while (InstBytesSize < End && !InstBytesFaulted) {
++    const auto From = reinterpret_cast<uint64_t>(Start) + InstBytesSize;
++    const auto PageEnd = (From & FEXCore::Utils::FEX_PAGE_MASK) + FEXCore::Utils::FEX_PAGE_SIZE;
++    const auto Want = std::min<uint64_t>(InstBytes.size() - InstBytesSize, PageEnd - From);
++    const auto Copied = FEXCore::ArchHelpers::Arm64::FaultSafeCopy(&InstBytes[InstBytesSize], reinterpret_cast<const void*>(From), Want);
++    InstBytesFaulted = Copied != Want;
++    // A copy that faults after some reads lost the page while it ran: none of the page can be fetched, as on hardware
++    if (!InstBytesFaulted) {
++      InstBytesSize += Copied;
++    }
++  }
++
++  return InstBytesSize > Offset ? std::min<size_t>(End, InstBytesSize) - Offset : 0;
++}
++
+ std::optional<uint8_t> Decoder::PeekByte(uint8_t Offset) {
+   uint64_t ByteAddress = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize + Offset);
+-  if (CheckRangeExecutable(ByteAddress, 1) == 1) {
+-    return InstStream.AdjustedInstStream[InstructionSize + Offset];
++  if (CheckRangeExecutable(ByteAddress, 1) == 1 && FetchInstBytes(InstructionSize + Offset, 1) == 1) {
++    return InstBytes[InstructionSize + Offset];
+   } else {
+     return std::nullopt;
+   }
+@@ -174,7 +206,12 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
+   // See ReadByte
+   auto ReadableSize = HitNonExecutableRange ? 0 : CheckRangeExecutable(Address, Size);
+   if (ReadableSize == Size) {
+-    std::memcpy(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size);
++    if (const auto Fetched = FetchInstBytes(InstructionSize, Size); Fetched != Size) {
++      ReadableSize = -int32_t {Fetched};
++    }
++  }
++  if (ReadableSize == Size) {
++    std::memcpy(&Res, &InstBytes[InstructionSize], Size);
+   } else {
+     // See PeekByte, this specific case may cause some executable memory to read as 0 but it doesn't matter as the entire instruction will be rolled back anyway.
+     Res = 0;
+@@ -1819,8 +1856,11 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+ }
+ 
+ bool Decoder::WritableCodeUnchanged() const {
++  // Fault-safe for the reason FetchInstBytes is. Bytes that can't be read now count as changed.
+   return std::ranges::all_of(WritableInsts, [](const WritableInst& Inst) {
+-    return std::memcmp(reinterpret_cast<const void*>(Inst.Address), Inst.Bytes.data(), Inst.Size) == 0;
++    std::array<uint8_t, MAX_INST_SIZE> Bytes;
++    return FEXCore::ArchHelpers::Arm64::FaultSafeCopy(Bytes.data(), reinterpret_cast<const void*>(Inst.Address), Inst.Size) == Inst.Size &&
++           std::memcmp(Bytes.data(), Inst.Bytes.data(), Inst.Size) == 0;
+   });
+ }
+ 
+@@ -1875,6 +1915,8 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
+   BlockInfo.CodePages = {CurrentCodePage};
+   BlockInfo.InWritableRange = false;
+   WritableInsts.clear();
++  // A compile copies the guest's bytes again
++  InstBytesStart = nullptr;
+ 
+   EntryBlock = true;
+   FinalInstruction = false;
+diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
+index c2a3c7284..e6220cc64 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEXCore/Source/Interface/Core/Frontend.h
+@@ -131,6 +131,7 @@ private:
+   // Negative: Number of bytes that failed to decode.
+   int32_t CheckRangeExecutable(uint64_t Address, uint64_t Size);
+ 
++  uint8_t FetchInstBytes(uint8_t Offset, uint8_t Size);
+   uint8_t ReadByte();
+   std::optional<uint8_t> PeekByte(uint8_t Offset);
+   std::pair<uint64_t, bool> ReadData(uint8_t Size);
+@@ -201,6 +202,13 @@ private:
+   std::array<uint8_t, MAX_INST_SIZE + sizeof(uint64_t)> Instruction;
+   // Where the bytes in Instruction end that the decoder read from the guest's memory, if before InstructionSize
+   uint8_t UnfetchedOffset {};
++  // The guest's bytes from InstBytesStart, the AdjustedInstStream of the instruction they were copied for, see
++  // FetchInstBytes. The room past MAX_INST_SIZE is for the fields ReadData reads past it, as only ReadByte stops there.
++  std::array<uint8_t, 32> InstBytes;
++  const uint8_t* InstBytesStart {};
++  uint8_t InstBytesSize {};
++  // Whether the copy of InstBytes faulted, at InstBytesSize
++  bool InstBytesFaulted {};
+   uint8_t LastEscapePrefix {};
+   FEXCore::X86Tables::DecodedInst* DecodeInst;
+ 
+diff --git a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
+index 939a58712..4f8a53c0b 100644
+--- a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
++++ b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
+@@ -2211,5 +2211,49 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
+   return std::nullopt;
+ }
+ 
++// x3 keeps Dst, so the end gets the count from the cursor in x0 wherever the copy stopped. A faulting post-indexed load
++// writes nothing back.
++__attribute__((naked)) size_t FaultSafeCopy(void* Dst, const void* Src, size_t Size) {
++  __asm volatile(R"(
++    mov x3, x0
++    b 2f
++  1:
++  .globl FEXCore_FaultSafeCopy_Read8
++  FEXCore_FaultSafeCopy_Read8:
++    ldr x4, [x1], #8
++    str x4, [x0], #8
++    sub x2, x2, #8
++  2:
++    cmp x2, #8
++    b.hs 1b
++    cbz x2, 4f
++  3:
++  .globl FEXCore_FaultSafeCopy_Read1
++  FEXCore_FaultSafeCopy_Read1:
++    ldrb w4, [x1], #1
++    strb w4, [x0], #1
++    subs x2, x2, #1
++    b.ne 3b
++  4:
++  .globl FEXCore_FaultSafeCopy_End
++  FEXCore_FaultSafeCopy_End:
++    sub x0, x0, x3
++    ret
++  )" ::
++                   : "memory");
++}
++
++extern "C" const uint32_t FEXCore_FaultSafeCopy_Read8[];
++extern "C" const uint32_t FEXCore_FaultSafeCopy_Read1[];
++extern "C" const uint32_t FEXCore_FaultSafeCopy_End[];
++
++uint64_t FaultSafeCopyResumePC(uint64_t ProgramCounter) {
++  if (ProgramCounter == reinterpret_cast<uint64_t>(FEXCore_FaultSafeCopy_Read8) ||
++      ProgramCounter == reinterpret_cast<uint64_t>(FEXCore_FaultSafeCopy_Read1)) {
++    return reinterpret_cast<uint64_t>(FEXCore_FaultSafeCopy_End);
++  }
++  return 0;
++}
++
+ 
+ } // namespace FEXCore::ArchHelpers::Arm64
+diff --git a/FEXCore/Source/Utils/ArchHelpers/Arm64_stubs.cpp b/FEXCore/Source/Utils/ArchHelpers/Arm64_stubs.cpp
+index adda8a26b..db668ddd1 100644
+--- a/FEXCore/Source/Utils/ArchHelpers/Arm64_stubs.cpp
++++ b/FEXCore/Source/Utils/ArchHelpers/Arm64_stubs.cpp
+@@ -2,6 +2,7 @@
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/ArchHelpers/Arm64.h>
+ #include <stdint.h>
++#include <string.h>
+ 
+ namespace FEXCore::ArchHelpers::Arm64 {
+ 
+@@ -16,6 +17,15 @@ HandleUnalignedAccess(FEXCore::Core::InternalThreadState* Thread, UnalignedHandl
+   ERROR_AND_DIE_FMT("HandleAtomicMemOp Not Implemented");
+ }
+ 
++size_t FaultSafeCopy(void* Dst, const void* Src, size_t Size) {
++  memcpy(Dst, Src, Size);
++  return Size;
++}
++
++uint64_t FaultSafeCopyResumePC(uint64_t ProgramCounter) {
++  return 0;
++}
++
+ #endif
+ 
+ } // namespace FEXCore::ArchHelpers::Arm64
+diff --git a/FEXCore/include/FEXCore/Utils/ArchHelpers/Arm64.h b/FEXCore/include/FEXCore/Utils/ArchHelpers/Arm64.h
+index 93141425a..879187319 100644
+--- a/FEXCore/include/FEXCore/Utils/ArchHelpers/Arm64.h
++++ b/FEXCore/include/FEXCore/Utils/ArchHelpers/Arm64.h
+@@ -3,6 +3,7 @@
+ 
+ #include <FEXCore/Utils/CompilerDefs.h>
+ 
++#include <stddef.h>
+ #include <stdint.h>
+ #include <optional>
+ 
+@@ -34,4 +35,21 @@ enum class UnalignedHandlerType {
+ [[nodiscard]]
+ FEX_DEFAULT_VISIBILITY std::optional<int32_t> HandleUnalignedAccess(
+   FEXCore::Core::InternalThreadState* Thread, UnalignedHandlerType HandleType, uintptr_t ProgramCounter, uint64_t* GPRs, bool IsJIT = true);
++
++/**
++ * @brief Copies Size bytes from Src to Dst, for reads of memory that can go away at any moment, such as guest code.
++ *
++ * A fault in a read of Src ends the copy when the frontend's fault handler resumes it at `FaultSafeCopyResumePC`. On
++ * Windows that is the handler's first step, which takes only the InvalidationTracker's IntervalsLock, so a caller must
++ * not hold that one. Without that the fault is raised as from any other read.
++ *
++ * @return The number of bytes copied. The reads are 8 bytes wide while 8 remain, so where one straddles two pages and the
++ * second faults, the readable bytes it covers on the first are not copied either.
++ */
++FEX_DEFAULT_VISIBILITY size_t FaultSafeCopy(void* Dst, const void* Src, size_t Size);
++
++/**
++ * @brief The host PC to resume a fault at ProgramCounter at, if that is a read of `FaultSafeCopy`, or 0.
++ */
++FEX_DEFAULT_VISIBILITY uint64_t FaultSafeCopyResumePC(uint64_t ProgramCounter);
+ } // namespace FEXCore::ArchHelpers::Arm64
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index af75b190d..3d2d9c2ae 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1220,6 +1220,15 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+ 
+ NTSTATUS ResetToConsistentState(EXCEPTION_RECORD* Exception, CONTEXT* GuestContext, ARM64_NT_CONTEXT* NativeContext) {
+   bool Cont {};
++  {
++    // The tracker can allocate with IntervalsLock held, see ResetToConsistentStateImpl
++    ScopedCallbackDisable guard;
++    Cont = FEX::Windows::HandleFaultSafeCopyFault(InvalidationTracker ? &*InvalidationTracker : nullptr, *Exception, NativeContext->Pc);
++  }
++  if (Cont) {
++    NtContinueNative(NativeContext, false);
++  }
++
+   if (FEX::Windows::IsDataAccessViolation(*Exception)) {
+     const auto FaultAddress = static_cast<uint64_t>(Exception->ExceptionInformation[1]);
+ 
+diff --git a/Source/Windows/Common/Exception.h b/Source/Windows/Common/Exception.h
+index 2c2882689..d4fe1c4b3 100644
+--- a/Source/Windows/Common/Exception.h
++++ b/Source/Windows/Common/Exception.h
+@@ -5,6 +5,7 @@
+ #include <windef.h>
+ #include <winternl.h>
+ 
++#include <FEXCore/Utils/ArchHelpers/Arm64.h>
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Debug/InternalThreadState.h>
+ 
+@@ -110,6 +111,30 @@ static inline bool IsSegmentLoad(TMutex& ThreadCreationMutex, TReg Rip) {
+   }
+ }
+ 
++// A compile reads guest code with FaultSafeCopy, and another process can take the page away meanwhile: it doesn't wait
++// for the code invalidation mutex the compile holds shared. An access violation there ends the copy, and the compile
++// stops at the byte as at one it can't fetch, see Decoder::FetchInstBytes. A read that used up a guard reads again, as
++// the guard is gone, so the guest never gets that guard's exception. Runs before anything else that handles an exception,
++// as the compile holds the code invalidation mutex shared, which ThreadCreationMutex comes before. It takes only
++// IntervalsLock, which a caller of FaultSafeCopy must not hold. Returns true if the thread continues at Pc.
++static inline bool HandleFaultSafeCopyFault(InvalidationTracker* Tracker, const EXCEPTION_RECORD& Rec, uint64_t& Pc) {
++  const auto ResumePc = FEXCore::ArchHelpers::Arm64::FaultSafeCopyResumePC(Pc);
++  if (!ResumePc) {
++    return false;
++  }
++  if (Rec.ExceptionCode == STATUS_GUARD_PAGE_VIOLATION) {
++    return true;
++  }
++  if (Rec.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || Rec.NumberParameters < 2) {
++    return false;
++  }
++  if (Tracker) {
++    Tracker->HandleCompileReadFault(static_cast<uint64_t>(Rec.ExceptionInformation[1]));
++  }
++  Pc = ResumePc;
++  return true;
++}
++
+ // Whether an access violation can be one of FEX's own faults. The call-ret stack, the lookup cache, the JIT guard page and
+ // trapped pages only take data accesses, as guest code is compiled and never run in place. An execute fault is a failed
+ // guest fetch that FEX raised, or on ARM64EC a native jump into memory that can't run. Handling either as one of these
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 187ffc509..60731d9a8 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -663,6 +663,11 @@ InvalidationTracker::FetchFault InvalidationTracker::HandleFetchFault(uint64_t A
+   return FetchFault::Retry;
+ }
+ 
++void InvalidationTracker::HandleCompileReadFault(uint64_t Address) {
++  std::unique_lock Lock(IntervalsLock);
++  FetchFaultPages[Address & FEXCore::Utils::FEX_PAGE_MASK] = ++FetchFaultGeneration;
++}
++
+ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint64_t Address) {
+   {
+     std::shared_lock Lock(IntervalsLock);
+diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
+index 919b91262..b32d8a8e2 100644
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -108,6 +108,10 @@ public:
+   // fault again and no compile stopped at the page since. LastRetry is per thread. Called with ThreadCreationMutex held,
+   // in a state where the hooks are not called for FEX's syscalls.
+   FetchFault HandleFetchFault(uint64_t Address, FetchRetry& LastRetry);
++  // A compile's read of guest code faulted at Address, which ends the block there with a fetch fault, see
++  // HandleFaultSafeCopyFault. Takes a new generation for the page, as a compile that stops at a page in
++  // TrackExecutableMapping does. Called in the compile, which holds the code invalidation mutex shared.
++  void HandleCompileReadFault(uint64_t Address);
+ 
+ private:
+   // NOTE: These assume IntervalsLock is held: for writing, by the first two.
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 939909d69..6299c2734 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -1374,6 +1374,10 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+   }
+   FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedSignalTime);
+ 
++  if (FEX::Windows::HandleFaultSafeCopyFault(InvalidationTracker ? &*InvalidationTracker : nullptr, *Exception, Context->Pc)) {
++    return true;
++  }
++
+   if (FEX::Windows::IsDataAccessViolation(*Exception)) {
+     const auto FaultAddress = static_cast<uint64_t>(Exception->ExceptionInformation[1]);
+     // A fault outside of the JIT, in a syscall that writes guest memory for one, takes FEX locks below

@@ -1,0 +1,53 @@
+From 5fd00995fd0b761bc1223866d4399a44857796a8 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Sun, 1 Nov 2026 15:46:59 +0800
+Subject: [PATCH 36/62] Windows: Take ThreadCreationMutex when JIT code
+ invalidates
+
+A full SMC check that finds changed code invalidates from JIT code, as
+does the Mono backpatcher. Both ran without ThreadCreationMutex, which
+guards the thread list the invalidation walks.
+
+The full SMC path also ran outside of the syscall callback state on
+ARM64EC. Invalidating clears the call-ret stack with VirtualFree and
+VirtualAlloc, so Wine called the notification hooks with the code
+invalidation mutex held. They wait for ThreadCreationMutex against the
+lock order, and then for the code invalidation mutex itself, which isn't
+recursive. With full checks, a thread that decommitted code and wrote
+other code to the page stopped both threads on x86_64.
+
+Take ThreadCreationMutex first, and on ARM64EC enter the callback state
+on that path, so that FEX's own syscalls skip the hooks as they do in a
+compile.
+---
+ Source/Windows/ARM64EC/Module.cpp | 4 ++++
+ Source/Windows/WOW64/Module.cpp   | 1 +
+ 2 files changed, 5 insertions(+)
+
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 94182cf85..9993b1758 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -912,6 +912,10 @@ public:
+   }
+ 
+   void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
++    // JIT code gets here for code that a full SMC check found changed, outside of the syscall callback state. Invalidating
++    // clears the call-ret stack with FEX's own memory syscalls, whose hooks would wait for the mutexes held for it.
++    ScopedCallbackDisable guard;
++    std::scoped_lock Lock(ThreadCreationMutex);
+     InvalidationTracker->InvalidateAlignedInterval(Start, Length, false);
+   }
+ 
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 94e5a9faf..867aa4f14 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -901,6 +901,7 @@ public:
+   }
+ 
+   void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
++    std::scoped_lock Lock(ThreadCreationMutex);
+     InvalidationTracker->InvalidateAlignedInterval(Start, Length, false);
+   }
+ 

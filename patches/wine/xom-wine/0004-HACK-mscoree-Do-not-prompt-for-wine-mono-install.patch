@@ -1,0 +1,23 @@
+From af730ea33bc68f8a84ad74439c0c456b7e938427 Mon Sep 17 00:00:00 2001
+From: Marc-Aurel Zent <mzent@codeweavers.com>
+Date: Thu, 10 Oct 2024 12:54:06 +0200
+Subject: [PATCH 04/28] HACK: mscoree: Do not prompt for wine mono install.
+
+(cherry picked from commit 63b8c1f49205650fa55139615e76b0f484e83075)
+---
+ dlls/mscoree/mscoree_main.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/dlls/mscoree/mscoree_main.c b/dlls/mscoree/mscoree_main.c
+index 4168ebc3883..3eb854272d8 100644
+--- a/dlls/mscoree/mscoree_main.c
++++ b/dlls/mscoree/mscoree_main.c
+@@ -957,7 +957,7 @@ end:
+ 
+ HRESULT WINAPI DllRegisterServer(void)
+ {
+-    install_wine_mono();
++    /* install_wine_mono(); */
+ 
+     return __wine_register_resources();
+ }

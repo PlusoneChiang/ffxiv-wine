@@ -1,0 +1,497 @@
+From c75fe1947ec2e93b392e5ff042109514d054df94 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Fri, 4 Dec 2026 22:41:18 -0500
+Subject: [PATCH 34/62] Windows: Raise the guard exception for code on a guard
+ page
+
+The executable intervals included guard pages, so the decoder read them.
+That read uses up the guard and raises its exception from inside the
+compile, where Wine dispatched it with the compile's state and locks and
+never finished walking the frames on that stack.
+
+Keep guard pages out of the decoder. Code on one now compiles to a block
+that raises an execute fault, and at the raise point a fault on a guard
+page clears the guard, raises STATUS_GUARD_PAGE_VIOLATION instead and
+drops that block, so the guest's next attempt runs the code.
+
+Nothing notifies when a guard goes to a data read or to another thread's
+fetch, so such a block can outlive its guard, and running it would fault
+on plain executable code. The same goes for any block that raises a
+fetch fault: a view of a section that isn't an image is executable from
+its map syscall on, and an image mapped outside of the loader isn't
+announced. So a fault on a page that is executable now drops the blocks
+of the page and runs the instruction again instead of raising.
+
+A compile that stops at a page that isn't committed, isn't executable
+or has a guard gives the page a new generation. A thread keeps the last
+fault it ran again and raises one that comes straight back at the same
+address and generation, so a fault that is real, such as an instruction
+over the length limit, is raised on the next attempt. A block of a later
+compile has a new generation and runs again. A raise for a page that
+isn't committed or executable forgets the kept fault.
+
+A free outside of the intervals and of the pages with a generation
+skips the code invalidation mutex after its syscall. Code is only
+compiled from the intervals and is invalidated when it leaves them, and
+a block that stopped outside of them stopped at a page with a
+generation, so such a free has no block to invalidate, for items queued
+by another process too.
+
+ScopedCallbackDisable moves up, as RaiseException needs it: on ARM64EC
+the fault comes through SynchronousExceptionHandler outside of the
+syscall callback state.
+
+Under WOW64 the fault comes through SynchronousExceptionHandler as well.
+Its RaiseException now returns for a fault the thread runs again, and
+the handler then enters the dispatcher's loop top at its
+ReturningStackLocation, which fills the static registers that the
+synchronous fault path spilled. A host fault in JIT code still resumes
+through its host context.
+
+The dispatcher stores ReturningStackLocation at each entry, and the
+Simulate of a user callback or APC enters it again from a syscall,
+deeper on the stack, and is left by a longjmp or an NtContinue. The
+syscall handler keeps the outer dispatcher's value across the syscall
+and puts it back, so a fault run again after a callback does not go on
+at the callback's depth and the stack does not shrink by one callback
+with each such pair.
+---
+ Source/Windows/ARM64EC/Module.cpp             | 62 +++++++++----
+ Source/Windows/Common/Exception.h             | 21 +++++
+ Source/Windows/Common/InvalidationTracker.cpp | 90 +++++++++++++++++--
+ Source/Windows/Common/InvalidationTracker.h   | 25 ++++++
+ Source/Windows/WOW64/Module.cpp               | 43 ++++++++-
+ 5 files changed, 212 insertions(+), 29 deletions(-)
+
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index bd2cca338..1f18b4f16 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -152,6 +152,7 @@ struct FrontendThreadData {
+   bool InCrossProcessWork {};
+   // Set from the first to the second notification around a syscall that takes code away, see NotifyAroundSyscall
+   bool HoldsCodeLock {};
++  FEX::Windows::InvalidationTracker::FetchRetry LastFetchRetry {};
+   bool InUntrackedRead {};
+   uint64_t UntrackedReadAddress {};
+   uint64_t UntrackedReadSize {};
+@@ -187,6 +188,22 @@ ThreadCPUArea GetCPUArea() {
+   return ThreadCPUArea(NtCurrentTeb());
+ }
+ 
++class ScopedCallbackDisable {
++private:
++  bool Prev;
++
++public:
++  ScopedCallbackDisable() {
++    const auto CPUArea = GetCPUArea();
++    Prev = CPUArea.Area->InSyscallCallback;
++    CPUArea.Area->InSyscallCallback = true;
++  }
++
++  ~ScopedCallbackDisable() {
++    GetCPUArea().Area->InSyscallCallback = Prev;
++  }
++};
++
+ // Wine defers a suspend of a thread in a syscall callback until it leaves the callback. Leaves that state, takes a
+ // suspend that was deferred already the way Wine's leave_syscall_callback does, and returns the state to restore.
+ auto LeaveSyscallCallback() {
+@@ -789,12 +806,35 @@ static void RaiseException(FEXCore::Core::InternalThreadState* Thread, const EXC
+   // X64 Windows always clears TF, DF and AF when handling an exception, restoring after.
+   // Current ARM64EC windows can only restore NZCV+SS when returning from an exception and other flags are left untouched from the handler context.
+   // TODO: Can extend wine to support this by mapping the remaining EFlags into reserved cpsr members.
+-  uint32_t EFlags = CTX->ReconstructCompactedEFLAGS(Thread, false, nullptr, 0);
+-  EFlags &= ~(1 << FEXCore::X86State::RFLAG_TF_RAW_LOC);
+-  CTX->SetFlagsFromCompactedEFLAGS(Thread, EFlags);
++  const uint32_t EFlags = CTX->ReconstructCompactedEFLAGS(Thread, false, nullptr, 0);
++  CTX->SetFlagsFromCompactedEFLAGS(Thread, EFlags & ~(1 << FEXCore::X86State::RFLAG_TF_RAW_LOC));
+ 
+   BOOL FirstChance = TRUE;
+   EXCEPTION_RECORD GuestRec = FEX::Windows::HandleGuestException(Fault, Rec, GuestContext.Pc, GuestContext.X8, GuestContext.X0, FirstChance);
++  const bool Retry = FEX::Windows::ApplyFetchFault(GuestRec, [Thread](uint64_t Address) {
++    // SynchronousExceptionHandler gets here outside of the syscall callback state, where memory syscalls that FEX makes
++    // while InvalidationTracker holds its lock would call the hooks, which wait for that lock.
++    ScopedCallbackDisable guard;
++    std::scoped_lock Lock(ThreadCreationMutex);
++    return InvalidationTracker->HandleFetchFault(Address, GetFrontendThreadData(Thread)->LastFetchRetry);
++  });
++  if (Retry) {
++    // The thread state is in the frame, so this only has to get back into the dispatcher, as for inline SMC
++    CTX->SetFlagsFromCompactedEFLAGS(Thread, EFlags);
++    const auto CPUArea = GetCPUArea();
++    ARM64_NT_CONTEXT ResumeContext {};
++    ResumeContext.ContextFlags = CONTEXT_ARM64_FULL;
++    ResumeContext.Pc = CPUArea.DispatcherLoopTopEnterECFillSRA();
++    ResumeContext.Sp = CPUArea.EmulatorStackBase();
++    ResumeContext.X11 = 0;                                        // Clear ENTRY_FILL_SRA_SINGLE_INST_REG
++    ResumeContext.X17 = reinterpret_cast<uint64_t>(CPUArea.Area); // Set EC_ENTRY_CPUAREA_REG
++    ResumeContext.X18 = reinterpret_cast<uint64_t>(NtCurrentTeb());
++    ResumeContext.Fpcr = GuestContext.Fpcr;
++    ResumeContext.Fpsr = GuestContext.Fpsr;
++    EnsureHardwareTSOForContinue(CPUArea, ResumeContext.Pc);
++    NtContinueNative(&ResumeContext, false);
++  }
++
+   if (GuestRec.ExceptionCode == EXCEPTION_SINGLE_STEP) {
+     GuestContext.Cpsr &= ~(1 << 21); // PSTATE.SS
+   } else if (GuestRec.ExceptionCode == EXCEPTION_BREAKPOINT) {
+@@ -1079,22 +1119,6 @@ void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {
+   GetCPUArea().Area->InSyscallCallback = Prev;
+ }
+ 
+-class ScopedCallbackDisable {
+-private:
+-  bool Prev;
+-
+-public:
+-  ScopedCallbackDisable() {
+-    const auto CPUArea = GetCPUArea();
+-    Prev = CPUArea.Area->InSyscallCallback;
+-    CPUArea.Area->InSyscallCallback = true;
+-  }
+-
+-  ~ScopedCallbackDisable() {
+-    GetCPUArea().Area->InSyscallCallback = Prev;
+-  }
+-};
+-
+ // Returns true if exception dispatch should be halted and the execution context restored to NativeContext
+ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* Exception, CONTEXT* GuestContext, ARM64_NT_CONTEXT* NativeContext) {
+   auto Thread = CPUArea.ThreadState();
+diff --git a/Source/Windows/Common/Exception.h b/Source/Windows/Common/Exception.h
+index e46e3f19d..c22a3dd4c 100644
+--- a/Source/Windows/Common/Exception.h
++++ b/Source/Windows/Common/Exception.h
+@@ -8,6 +8,8 @@
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Debug/InternalThreadState.h>
+ 
++#include "InvalidationTracker.h"
++
+ namespace FEX::Windows {
+ 
+ static inline EXCEPTION_RECORD ReconstructExceptionRecordFromSynchronousFault(FEXCore::Core::CpuStateFrame::SynchronousFaultDataStruct& Fault) {
+@@ -176,4 +178,23 @@ static inline EXCEPTION_RECORD HandleGuestException(FEXCore::Core::CpuStateFrame
+   Dst.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
+   return Dst;
+ }
++
++// The decoder stays out of guard pages, so executing one ends in the execute fault of a block that stopped there. Passes
++// the fault in Rec, as returned by HandleGuestException, to Handle(Address), which takes the first byte that couldn't be
++// fetched. Rec becomes the guard page's one exception if that's what Handle says, after which the guest's next attempt
++// runs the code, or faults if the page isn't executable. Returns true if the thread must run the instruction again
++// instead of raising Rec.
++template<typename THandleFetchFault>
++static inline bool ApplyFetchFault(EXCEPTION_RECORD& Rec, THandleFetchFault&& Handle) {
++  if (Rec.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || Rec.NumberParameters != 2 || Rec.ExceptionInformation[0] != EXCEPTION_EXECUTE_FAULT) {
++    return false;
++  }
++
++  switch (Handle(static_cast<uint64_t>(Rec.ExceptionInformation[1]))) {
++  case InvalidationTracker::FetchFault::GuardPage: Rec.ExceptionCode = STATUS_GUARD_PAGE_VIOLATION; return false;
++  case InvalidationTracker::FetchFault::Retry: return true;
++  case InvalidationTracker::FetchFault::Raise: return false;
++  }
++  return false;
++}
+ } // namespace FEX::Windows
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index d1ec45aec..3e3973e3a 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -46,7 +46,10 @@ static bool ProtIsWritable(ULONG Prot) {
+ }
+ 
+ bool InvalidationTracker::ProtIsEffectivelyExecutable(ULONG Prot) const {
+-  return ProtHasExec(Prot) || (DEPDisabled && ProtIsReadable(Prot));
++  // A read of a guard page uses up the guard and raises its exception in the reader, so the decoder must never get there:
++  // Wine would dispatch the exception from inside the compile. Code on a guard page compiles to a block that raises the
++  // fault, which HandleFetchFault makes the guard's own exception.
++  return !(Prot & PAGE_GUARD) && (ProtHasExec(Prot) || (DEPDisabled && ProtIsReadable(Prot)));
+ }
+ 
+ void InvalidationTracker::AddExecutableInterval(FEXCore::IntervalList<uint64_t>::Interval ProtInterval, ULONG Prot) {
+@@ -105,7 +108,7 @@ bool InvalidationTracker::ProtectTakesCodeAway(uint64_t Address, uint64_t Size,
+   }
+ 
+   std::shared_lock Lock(IntervalsLock);
+-  if (!(Prot & PAGE_GUARD) && ProtIsEffectivelyExecutable(Prot)) {
++  if (ProtIsEffectivelyExecutable(Prot)) {
+     return false;
+   }
+   if (XIntervals.Intersect({AlignedBase, AlignedEnd})) {
+@@ -196,7 +199,7 @@ void InvalidationTracker::HandleProcessExecuteFlagsChange(ULONG Flags) {
+ 
+     while (VirtualQuery(reinterpret_cast<LPCVOID>(Address), &Info, sizeof(Info))) {
+       uint64_t BaseAddress = reinterpret_cast<uint64_t>(Info.BaseAddress);
+-      if (Info.State == MEM_COMMIT && ProtIsReadable(Info.Protect) && !ProtHasExec(Info.Protect)) {
++      if (Info.State == MEM_COMMIT && ProtIsEffectivelyExecutable(Info.Protect) && !ProtHasExec(Info.Protect)) {
+         const auto AlignedBase = BaseAddress & FEXCore::Utils::FEX_PAGE_MASK;
+         const auto AlignedSize = (BaseAddress - AlignedBase + Info.RegionSize + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
+         FEXCore::IntervalList<uint64_t>::Interval ProtInterval {AlignedBase, AlignedBase + AlignedSize};
+@@ -291,6 +294,7 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
+     std::unique_lock Lock(IntervalsLock);
+     XIntervals.Remove({SectionBase, SectionBase + SectionSize});
+     RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
++    ForgetFetchFaultPages(SectionBase, SectionBase + SectionSize);
+     UnmappingSection = {SectionBase, SectionBase + SectionSize};
+   }
+ 
+@@ -323,8 +327,16 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
+   // Removed before invalidating, so no code compiled from the range outlives it
+   if (Free) {
+     std::unique_lock Lock(IntervalsLock);
++    // Code is only compiled from the intervals and is invalidated when it leaves them. A block that stopped at a page
++    // outside of them raises a fetch fault, and TrackExecutableMapping put that page in FetchFaultPages, or the block goes
++    // in FinishSectionUnmap. So a free outside of both has no block to invalidate.
++    if (!XIntervals.Intersect({AlignedBase, AlignedBase + AlignedSize}) &&
++        FetchFaultPages.lower_bound(AlignedBase) == FetchFaultPages.lower_bound(AlignedBase + AlignedSize)) {
++      return;
++    }
+     XIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+     RWXIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
++    ForgetFetchFaultPages(AlignedBase, AlignedBase + AlignedSize);
+   }
+ 
+   InvalidateIntervalInternal(AlignedBase, AlignedSize, CodeLockHeld);
+@@ -425,9 +437,15 @@ bool InvalidationTracker::TrackExecutableMapping(uint64_t Address) {
+   }
+ 
+   MEMORY_BASIC_INFORMATION Info;
+-  if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Address), MemoryBasicInformation, &Info, sizeof(Info), nullptr) ||
+-      Info.State != MEM_COMMIT || (Info.Protect & PAGE_GUARD) ||
+-      !(ProtHasExec(Info.Protect) || (DEPDisabled && ProtIsReadable(Info.Protect)))) {
++  if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Address), MemoryBasicInformation, &Info, sizeof(Info), nullptr)) {
++    return false;
++  }
++
++  // The compile stops before the page, and a block that starts there raises a fetch fault. A new generation tells it
++  // from the blocks of earlier compiles in HandleFetchFault, and keeps a free of the page from skipping the
++  // invalidation, see InvalidateAlignedInterval.
++  if (Info.State != MEM_COMMIT || !ProtIsEffectivelyExecutable(Info.Protect)) {
++    FetchFaultPages[Address & FEXCore::Utils::FEX_PAGE_MASK] = ++FetchFaultGeneration;
+     return false;
+   }
+ 
+@@ -436,6 +454,66 @@ bool InvalidationTracker::TrackExecutableMapping(uint64_t Address) {
+   return true;
+ }
+ 
++void InvalidationTracker::ForgetFetchFaultPages(uint64_t Begin, uint64_t End) {
++  FetchFaultPages.erase(FetchFaultPages.lower_bound(Begin), FetchFaultPages.lower_bound(End));
++}
++
++InvalidationTracker::FetchFault InvalidationTracker::HandleFetchFault(uint64_t Address, FetchRetry& LastRetry) {
++  const auto Page = Address & FEXCore::Utils::FEX_PAGE_MASK;
++
++  MEMORY_BASIC_INFORMATION Info;
++  if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Page), MemoryBasicInformation, &Info, sizeof(Info), nullptr) ||
++      Info.State != MEM_COMMIT) {
++    LastRetry = {};
++    return FetchFault::Raise;
++  }
++
++  // The block that raised the fault goes in the notifications below. It has this page among its code pages even when it
++  // starts on the page before, as the decoder adds the page of the longest instruction it could find there.
++  if (Info.Protect & PAGE_GUARD) {
++    const ULONG Prot = Info.Protect & ~PAGE_GUARD;
++    void* TmpAddress = reinterpret_cast<void*>(Page);
++    SIZE_T TmpSize = FEXCore::Utils::FEX_PAGE_SIZE;
++    ULONG TmpProt;
++    if (!NT_SUCCESS(NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, Prot, &TmpProt))) {
++      return FetchFault::Raise;
++    }
++
++    HandleMemoryProtectionNotification(Page, FEXCore::Utils::FEX_PAGE_SIZE, Prot);
++    return FetchFault::GuardPage;
++  }
++
++  // A block compiled while its page wasn't executable raises the fault until something drops it, and a page can become
++  // executable without a notification: nothing notifies when a guard goes to a data read or to another thread's fetch,
++  // a view of a section that isn't an image is executable from its map syscall on, and an image mapped outside of the
++  // loader isn't announced. So a fault on a page that is executable now runs the instruction again, after the
++  // notification below has dropped the blocks of the page. The generation says which compile last stopped at the page,
++  // see TrackExecutableMapping. The instruction runs again unless this is the fault the thread last ran again, at the
++  // same generation. Then no compile stopped at the page since, so the fault is real, as with an instruction over the
++  // length limit, and is raised. Only the last fault is kept, so faults that take turns in a thread each run again
++  // before their raise. A raise for a page that isn't committed or executable forgets it, so the next fault that finds
++  // its page executable runs again.
++  const auto [Executable, Generation] = [&]() -> std::pair<bool, uint64_t> {
++    std::shared_lock Lock(IntervalsLock);
++    const auto It = FetchFaultPages.find(Page);
++    return {ProtIsEffectivelyExecutable(Info.Protect), It != FetchFaultPages.end() ? It->second : 0};
++  }();
++
++  if (!Executable) {
++    LastRetry = {};
++    return FetchFault::Raise;
++  }
++
++  const FetchRetry Retry {Address, Generation};
++  if (LastRetry == Retry) {
++    return FetchFault::Raise;
++  }
++
++  LastRetry = Retry;
++  HandleMemoryProtectionNotification(Page, FEXCore::Utils::FEX_PAGE_SIZE, Info.Protect);
++  return FetchFault::Retry;
++}
++
+ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint64_t Address) {
+   {
+     std::shared_lock Lock(IntervalsLock);
+diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
+index e857b4a94..0546d25c4 100644
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -3,6 +3,7 @@
+ 
+ #include <FEXCore/Utils/IntervalList.h>
+ #include <FEXCore/HLE/SyscallHandler.h>
++#include <FEXCore/fextl/map.h>
+ #include <FEXCore/fextl/vector.h>
+ #include <mutex>
+ #include <shared_mutex>
+@@ -68,12 +69,31 @@ public:
+ 
+   FEXCore::HLE::ExecutableRangeInfo QueryExecutableRange(uint64_t Address);
+ 
++  // What to do about the execute fault of a block that couldn't decode an instruction:
++  enum class FetchFault {
++    Raise,     // Raise it as it is
++    GuardPage, // Raise the guard page's exception instead
++    Retry,     // Run the instruction again
++  };
++  // The fault a thread last ran again, see HandleFetchFault
++  struct FetchRetry {
++    uint64_t Address {};
++    uint64_t Generation {};
++    bool operator==(const FetchRetry&) const = default;
++  };
++  // Address is the first byte the instruction couldn't fetch. A guard page there has its guard used up, as the fault would
++  // have on hardware. On a page that is executable now the instruction runs again, unless the thread last ran the same
++  // fault again and no compile stopped at the page since. LastRetry is per thread. Called with ThreadCreationMutex held,
++  // in a state where the hooks are not called for FEX's syscalls.
++  FetchFault HandleFetchFault(uint64_t Address, FetchRetry& LastRetry);
++
+ private:
+   // NOTE: These assume IntervalsLock is held: for writing, by the first two.
+   void AddExecutableInterval(FEXCore::IntervalList<uint64_t>::Interval ProtInterval, ULONG Prot);
+   bool TrackExecutableMapping(uint64_t Address);
+   FEXCore::HLE::ExecutableRangeInfo QueryExecutableRangeLocked(uint64_t Address);
+   bool ProtIsEffectivelyExecutable(ULONG Prot) const;
++  void ForgetFetchFaultPages(uint64_t Begin, uint64_t End);
+ 
+   void DetectMonoBackpatcherBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC);
+   void DisableSMCDetection();
+@@ -105,6 +125,11 @@ private:
+   // asked about it meanwhile, protected by IntervalsLock
+   std::pair<uint64_t, uint64_t> UnmappingSection {};
+   bool UnmappingSectionMissed {false};
++  // The pages a compile found not executable, which its block raises a fetch fault for: not committed, not executable or
++  // a guard page. Each has a number that the last such compile took from FetchFaultGeneration. Protected by
++  // IntervalsLock, see TrackExecutableMapping and HandleFetchFault.
++  fextl::map<uint64_t, uint64_t> FetchFaultPages;
++  uint64_t FetchFaultGeneration {};
+ 
+   bool MonoBackpatcherDetectionPending {false};
+   uint64_t MonoBase {0};
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index e85f998f0..13d76c30e 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -126,6 +126,7 @@ struct FrontendThreadData {
+   bool NotifyEnteredSyscallCallback {};
+   // Set from the first to the second notification around a syscall that takes code away, see NotifyAroundSyscall
+   bool HoldsCodeLock {};
++  FEX::Windows::InvalidationTracker::FetchRetry LastFetchRetry {};
+   CHPE_V2_CPU_AREA_INFO CpuArea {};
+   // The guest's FPCR rounding mode and flush to zero when the thread last left the JIT, with the x87 control word and
+   // MXCSR at that time, see Context::RestoreGuestFPCR.
+@@ -741,20 +742,42 @@ bool HandleSuspendInterrupt(CONTEXT* Context) {
+ } // namespace Context
+ 
+ namespace Exception {
+-static void RaiseException(FEXCore::Core::InternalThreadState* Thread, const PEXCEPTION_RECORD Rec, WOW64_CONTEXT* GuestContext,
++// Raises the guest exception of Rec, or returns true if the thread must run the instruction again instead, see
++// ApplyFetchFault. The caller then gets back into the dispatcher, with the thread state in the frame.
++static bool RaiseException(FEXCore::Core::InternalThreadState* Thread, const PEXCEPTION_RECORD Rec, WOW64_CONTEXT* GuestContext,
+                            FEXCore::Core::CpuStateFrame::SynchronousFaultDataStruct& Fault) {
+   auto FrontendData = GetFrontendThreadData(Thread);
+   BOOL FirstChance = TRUE;
+ 
+   // Needs to be stored in not a stack-variable otherwise WINE can overwrite it on NtRaiseException.
+   FrontendData->TmpRecord = FEX::Windows::HandleGuestException(Fault, *Rec, GuestContext->Eip, GuestContext->Eax, GuestContext->Ecx, FirstChance);
+-  if (Rec->ExceptionCode == EXCEPTION_SINGLE_STEP) {
++  const bool Retry = FEX::Windows::ApplyFetchFault(FrontendData->TmpRecord, [FrontendData](uint64_t Address) {
++    std::scoped_lock Lock(ThreadCreationMutex);
++    return InvalidationTracker->HandleFetchFault(Address, FrontendData->LastFetchRetry);
++  });
++  if (Retry) {
++    // The instruction had its single step already: as from a context a handler continues with, TF comes back blocked for it.
++    CTX->SetFlagsFromCompactedEFLAGS(Thread, GuestContext->EFlags);
++    return true;
++  }
++
++  if (FrontendData->TmpRecord.ExceptionCode == EXCEPTION_SINGLE_STEP) {
+     GuestContext->EFlags &= ~(1 << FEXCore::X86State::RFLAG_TF_RAW_LOC);
+   }
+   // wow64.dll will handle adjusting PC in the dispatched context after a breakpoint
+ 
+   Context::UnlockJITContext();
+   NtRaiseException(&FrontendData->TmpRecord, GetTLS().EntryContext(), FirstChance);
++  return false;
++}
++
++// Gets back into the dispatcher from a synchronous fault, at the top of its loop with the static registers filled from
++// Frame, on Sp, the stack its blocks run on. The fault came from a block, so nothing else is on that stack.
++__attribute__((naked)) static void EnterDispatcherFillSRA(FEXCore::Core::CpuStateFrame* Frame, uint64_t Sp, uint64_t LoopTop) {
++  asm("mov sp, x1;"
++      "mov x28, x0;" // STATE
++      "mov x1, xzr;" // Clear ENTRY_FILL_SRA_SINGLE_INST_REG
++      "br x2;");
+ }
+ 
+ [[noreturn]]
+@@ -768,7 +791,10 @@ static void SynchronousExceptionHandler(FEXCore::Context::Context* CTX, FEXCore:
+   EXCEPTION_RECORD Record = FEX::Windows::ReconstructExceptionRecordFromSynchronousFault(Frame->SynchronousFaultData);
+ 
+   // wow64.dll will handle adjusting PC in the dispatched context after a breakpoint
+-  RaiseException(Thread, &Record, WowContext, Frame->SynchronousFaultData);
++  if (RaiseException(Thread, &Record, WowContext, Frame->SynchronousFaultData)) {
++    FEX::Windows::HardwareTSO::EnsureOn(Frame);
++    EnterDispatcherFillSRA(Frame, Frame->ReturningStackLocation, SignalDelegator->GetConfig().AbsoluteLoopTopAddressFillSRA);
++  }
+ 
+   ERROR_AND_DIE_FMT("This should always noreturn");
+ }
+@@ -856,9 +882,13 @@ public:
+     const auto TLS = GetTLS();
+     // Stash the the context pointer on the stack, as Simulate can be called from this syscall handler which would overwrite it
+     CONTEXT* EntryContext = TLS.EntryContext();
++    // The same for the dispatcher's entry sp, where SynchronousExceptionHandler enters it again. The Simulate of a user
++    // callback or APC stores its own and is left by a longjmp or an NtContinue, so nothing else puts this one back.
++    const uint64_t ReturningStackLocation = Frame->ReturningStackLocation;
+     // Call the syscall handler with unwind information pointing to Simulate as its caller
+     SEHFrameTrampoline1Args(reinterpret_cast<void*>(Frame), reinterpret_cast<void*>(&HandleSyscallImpl), EntryContext->Sp, EntryContext->Pc);
+     TLS.EntryContext() = EntryContext;
++    Frame->ReturningStackLocation = ReturningStackLocation;
+   }
+ 
+   std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t Address) override {
+@@ -1396,7 +1426,12 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+   WOW64_CONTEXT* WowContext = Context::ReconstructWowContext(Context);
+ 
+   LogMan::Msg::DFmt("pc: {:X} eip: {:X} code: {:X}", Context->Pc, WowContext->Eip, Exception->ExceptionCode);
+-  Exception::RaiseException(Thread, Ptrs->ExceptionRecord, WowContext, Thread->CurrentFrame->SynchronousFaultData);
++  if (Exception::RaiseException(Thread, Ptrs->ExceptionRecord, WowContext, Thread->CurrentFrame->SynchronousFaultData)) {
++    // The thread state is in the frame, so this only has to get back into the dispatcher, as for a suspend
++    Context->Pc = SignalDelegator->GetConfig().AbsoluteLoopTopAddressFillSRA;
++    Context->X1 = 0; // Clear ENTRY_FILL_SRA_SINGLE_INST_REG
++    return true;
++  }
+   return false;
+ }
+ 

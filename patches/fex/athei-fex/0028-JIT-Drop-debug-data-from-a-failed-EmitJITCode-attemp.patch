@@ -1,0 +1,26 @@
+From c67f5006ccfa2678c64a38f1264f0e3de096b827 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Sun, 1 Nov 2026 00:01:08 +0800
+Subject: [PATCH 28/62] JIT: Drop debug data from a failed EmitJITCode attempt
+
+A far jump restart moves the host code. The GuestOpcodes entries of the
+failed attempt stayed in the block tail, so RestoreRIPFromHostPC could
+return a later guest address.
+---
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 5820dc649..2d2f11707 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -897,6 +897,9 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
+ 
+   CodeData.EntryPoints.clear();
++  // A restart can move the host code, so the offsets of a previous attempt are stale.
++  DebugData->Subblocks.clear();
++  DebugData->GuestOpcodes.clear();
+ 
+   // Fairly excessive buffer range to make sure we don't overflow
+   // One page baseline, plus SSANodeMultipler bytes, plus another page for guard page.

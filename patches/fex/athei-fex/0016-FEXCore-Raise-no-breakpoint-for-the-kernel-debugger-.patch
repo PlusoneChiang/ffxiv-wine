@@ -1,0 +1,56 @@
+From b691e2ccf5ab3a2bfbc723f23900944ea187ffd4 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Fri, 23 Oct 2026 12:57:56 +0800
+Subject: [PATCH 16/62] FEXCore: Raise no breakpoint for the kernel debugger
+ services of INT 0x2D
+
+On x64 Windows, INT 0x2D with RAX set to BREAKPOINT_PRINT (1),
+BREAKPOINT_LOAD_SYMBOLS (3), BREAKPOINT_UNLOAD_SYMBOLS (4) or
+BREAKPOINT_COMMAND_STRING (5) raises no exception and continues after
+the byte that follows the instruction, as Wine does on x86-64 hosts.
+FEX raised a breakpoint for every service. Wine's ntdll exception test
+checks these in test_debug_service and test_prot_fault, and in the
+latter the handler then continued at the wrong address with a
+misaligned stack, so the test process died.
+
+On ARM64EC, continue there for those services and raise the breakpoint
+for the others as before. 32-bit code keeps raising it for all of them,
+as WoW64 does.
+---
+ .../Interface/Core/OpcodeDispatcher.cpp       | 23 +++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 3e1c767d7..b9b25fa28 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -5089,6 +5089,29 @@ void OpDispatchBuilder::INTOp(OpcodeArgs) {
+ 
+         return;
+       }
++
++      // Debug service. x64 Windows raises no exception for the services that only talk to a kernel debugger,
++      // BREAKPOINT_PRINT (1), BREAKPOINT_LOAD_SYMBOLS (3), BREAKPOINT_UNLOAD_SYMBOLS (4) and
++      // BREAKPOINT_COMMAND_STRING (5), and continues after the byte that follows the INT. The other services raise
++      // the breakpoint below.
++      constexpr uint8_t DEBUG_SERVICE_LITERAL = 0x2D;
++      if (Literal == DEBUG_SERVICE_LITERAL && Is64BitMode) {
++        Ref Service = LoadGPRRegister(X86State::REG_RAX);
++        Ref Ignored = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::EQ, Service, Constant(1), Constant(1), Constant(0));
++        Ignored = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::ULE, Sub(OpSize::i64Bit, Service, 3), Constant(2), Constant(1), Ignored);
++
++        auto CondJump_ = CondJump(Ignored, CondClass::EQ);
++        auto SkipBlock = CreateNewCodeBlockAfter(GetCurrentBlock());
++        SetFalseJumpTarget(CondJump_, SkipBlock);
++        SetCurrentCodeBlock(SkipBlock);
++        StartNewBlock();
++        ExitFunction(GetRelocatedPC(Op, 1));
++
++        auto RaiseBlock = CreateNewCodeBlockAfter(SkipBlock);
++        SetTrueJumpTarget(CondJump_, RaiseBlock);
++        SetCurrentCodeBlock(RaiseBlock);
++        StartNewBlock();
++      }
+     }
+ 
+     Reason.ErrorRegister = Literal << 3 | (0b010);

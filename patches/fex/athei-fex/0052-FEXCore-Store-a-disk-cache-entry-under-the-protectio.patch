@@ -1,0 +1,43 @@
+From efb55325f0c746ff916ebbe926bd3af155f01123 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Thu, 26 Nov 2026 06:11:25 -0500
+Subject: [PATCH 52/62] FEXCore: Store a disk cache entry under the protection
+ its code was made for
+
+DiskCache::Store made the lookup key from the protection of the block's
+range at store time, while the block's code was generated for the
+ranges the decoder read. A protect of another thread, or the queued
+protect of another process that a thread of this one processes, can
+make the range writable during the compile. The block then had no
+per-instruction write-back of the MMX registers and the upper YMM
+halves and was stored under the writable key. A later hit there, with
+the range writable, lost those values on inline SMC, as the fault
+handler rebuilds the state from the context.
+
+Store now drops a block whose range is writable when no code of it was
+decoded from a writable range. A block decoded from a writable range
+that is read-only by the store keeps being stored under the read-only
+key: its code writes back more than that key needs.
+---
+ FEXCore/Source/Interface/Core/DiskCache.cpp | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.cpp b/FEXCore/Source/Interface/Core/DiskCache.cpp
+index 0031c1326..800bf5a6b 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.cpp
++++ b/FEXCore/Source/Interface/Core/DiskCache.cpp
+@@ -1252,6 +1252,14 @@ namespace DiskCache {
+     memcpy(BlobData + HeaderOffset, &Header, sizeof(Header));
+ 
+     auto RangeInfo = CTX->SyscallHandler->QueryGuestExecutableRange(Thread, GuestRIP);
++    // The key takes the range's protection now, the code was generated for the ranges the decoder read: without a
++    // writable one it writes the MMX registers and the upper YMM halves back only at the end of the block, see
++    // SetWriteBackVectorCacheEachInst. A protect of another thread or process can make the range writable during the
++    // compile, and a hit under the writable key would then lose them on inline SMC.
++    if (RangeInfo.Writable && !DecodedBlockInfo->InWritableRange) {
++      LogMan::Msg::IFmt("DiskCache: not storing the block at {:#x}, its range became writable after it was decoded", GuestRIP);
++      return false;
++    }
+     uint64_t LookupKey =
+       MakeLookupKey(Thread, GuestCodeKey, RangeInfo.Writable, GuestRIP == CTX->GetMonoBackPatcherBlock().load(std::memory_order_relaxed));
+ 

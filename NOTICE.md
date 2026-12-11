@@ -1,0 +1,26 @@
+# Licensing and third-party notices
+
+## Source code and patches
+
+| Component | License and source |
+| --- | --- |
+| WineHQ and WineCX | GNU LGPL-2.1-or-later. The Wine authors' copyright notices and file-level terms apply. See the [WineHQ license](winehq/LICENSE), [WineCX license](winecx/LICENSE), and [LGPL text](LICENSES/LGPL-2.1.txt). |
+| XOM Wine patches | Wine changes from [marzent/winecx](https://github.com/marzent/winecx) retain the original LGPL-2.1-or-later and file-level notices. The patches retain commit authorship and source records. |
+| Hadron Wine patches | Copyright © 2026 David Andrews. LGPL-2.1-or-later. See the [Hadron Wine patch license](patches/wine/hadron-wine/LICENSE). |
+| FEX and athei FEX patches | The FEX code from [FEX-Emu/FEX](https://github.com/FEX-Emu/FEX) and [athei/FEX](https://github.com/athei/FEX) is MIT-licensed. Individual files and dependencies retain their original notices. See the [FEX MIT license](LICENSES/FEX-MIT.txt). |
+| Hadron FEX patches | Copyright © 2026 David Andrews. MIT. See the [Hadron FEX patch license](patches/fex/hadron-fex/LICENSE). The nested rpmalloc source is covered by its [upstream terms](https://github.com/FEX-Emu/rpmalloc/tree/ed227446afce6ff505b312bae1e10a3daaeeea39). |
+
+## Prebuilt graphics components
+
+- The DXMT modules in `overrides/lib/wine/` come from the official [DXMT 0.81 release](https://github.com/3Shain/dxmt/releases/tag/v0.81), built from [commit `ca4f7fb`](https://github.com/3Shain/dxmt/tree/ca4f7fb1865e8b5bf4e09026ed1763898b2e6709). This includes DXMT's `nvapi64.dll` and `nvngx.dll` compatibility modules. The release archive `dxmt-v0.81.tar.gz` has SHA-256 `476e59eccd974c3dc74510ea8a9d8d923684414ff1a67c3c76d919cc05eccbe3`. See the [DXMT license notice](LICENSES/DXMT-LICENSE.txt) and the [LGPL text](LICENSES/LGPL-2.1.txt).
+- The x86_64 `d3dcompiler_47.dll` contains Microsoft identification strings. Its original distribution package and applicable redistribution terms have yet to be confirmed.
+
+## Runtime dependencies
+
+Libraries packaged through Nix retain their upstream licenses. Playback uses GStreamer, its plug-ins, and FFmpeg. Fonts and TLS use FreeType and GnuTLS, and the x86_64 runtime also includes MoltenVK. FFmpeg's terms depend on the build options used. FEX's native and statically linked dependencies also retain their own notices. [GStreamer licensing](https://gstreamer.freedesktop.org/documentation/frequently-asked-questions/licensing.html) · [FFmpeg licensing](https://www.ffmpeg.org/legal.html) · [MoltenVK license](https://github.com/KhronosGroup/MoltenVK/blob/main/LICENSE)
+
+For each runtime release, verify the included dependencies, include their applicable license and copyright notices, provide corresponding source as required by their terms, and confirm the provenance and redistribution rights of prebuilt graphics binaries.
+
+## Trademarks
+
+FINAL FANTASY and FINAL FANTASY XIV are trademarks or registered trademarks of Square Enix Holdings Co., Ltd. Square Enix does not sponsor or endorse this project.

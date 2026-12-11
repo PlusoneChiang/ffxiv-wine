@@ -1,0 +1,491 @@
+From c49607bf3cc821d8b1698df2e9f8a9dcdc6cc77a Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Sat, 5 Dec 2026 00:28:25 -0500
+Subject: [PATCH 56/62] InvalidationTracker: Check the code of a page whose
+ writes keep faulting
+
+Data that shares a writable page with code, such as the variables in the
+code section of a patch DLL, makes every store into the page take the
+trap cycle: the fault, the untrap, the invalidation of the page and a
+compile that traps it again. That costs tens of microseconds a store, the
+same for a one-instruction block, so a hook that stores into its own page
+every frame costs a millisecond or more per frame.
+
+A page now stays writable once writes to addresses of it that faulted
+before keep faulting: 128 such faults within a second. Every block with an
+instruction on the page is compiled with ForceFullSMCDetection, so it
+checks each instruction before it runs it, as FEX_SMCCHECKS=full does,
+and a write to the page needs no fault. Faults at new addresses don't
+count, so a guest JIT that appends code to a page that already runs keeps
+the page trapped and its code unchecked.
+
+- The page goes into ValidatedIntervals in the fault, with the code
+  invalidation mutex held exclusively, after its code was invalidated, so
+  no block that skips the checks is left or being compiled.
+- ProtectRWXIntervals never traps such a page, and
+  QueryGuestExecutableRange cuts the RWX ranges at it and reports it
+  with ValidateCode, which the decoder turns into ForceFullSMCDetection
+  for the blocks it holds instructions of.
+- A protect, free or unmap that takes the page out of RWXIntervals ends
+  it, before its code is invalidated.
+- A write to such a page can land between the decode and the read of the
+  code that an instruction's check is made from, also on the last compile
+  attempt, which skips WritableCodeUnchanged. The check is made only when
+  that read matches what the decoder read (InstMatchesDecoded); otherwise
+  the block drops itself at the instruction, as for code that can't be
+  read.
+- The disk cache stores no block with such an instruction and drops a
+  hit that has such a page among its guest pages: a cached block need not
+  check its instructions.
+
+FEX_SMCCHECKS=full traps such pages too, so it gains the same way: all
+its code already checks its instructions.
+---
+ FEXCore/Source/Interface/Core/Core.cpp        |  13 ++-
+ FEXCore/Source/Interface/Core/DiskCache.cpp   |   6 +-
+ FEXCore/Source/Interface/Core/Frontend.cpp    |  23 ++++
+ FEXCore/Source/Interface/Core/Frontend.h      |  12 ++
+ FEXCore/include/FEXCore/HLE/SyscallHandler.h  |   2 +
+ Source/Windows/Common/InvalidationTracker.cpp | 108 +++++++++++++++---
+ Source/Windows/Common/InvalidationTracker.h   |  25 ++++
+ 7 files changed, 172 insertions(+), 17 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 3488d133f..a62cf12e1 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -851,10 +851,13 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+           auto InstAddressReg = Thread->OpDispatcher->_EntrypointOffset(GPRSize, InstAddress - GuestRIP);
+ 
+           // Fault-safe, as the decoder's reads are, see Decoder::FetchInstBytes. Bytes that went away since the decoder
+-          // read them count as changed, so the block drops itself here, and the next compile stops at them.
++          // read them count as changed, so the block drops itself here, and the next compile stops at them. So do bytes
++          // that changed since the decode: the check has to be of the code the block was made from, and a page whose
++          // writes don't fault, see ExecutableRangeInfo::ValidateCode, can change at any time.
+           std::array<uint8_t, 16> Code;
+           IR::Ref CodeChanged {};
+-          if (FEXCore::ArchHelpers::Arm64::FaultSafeCopy(Code.data(), ExistingCodePtr, DecodedInfo->InstSize) == DecodedInfo->InstSize) {
++          if (FEXCore::ArchHelpers::Arm64::FaultSafeCopy(Code.data(), ExistingCodePtr, DecodedInfo->InstSize) == DecodedInfo->InstSize &&
++              Thread->FrontendDecoder->InstMatchesDecoded(InstAddress, {Code.data(), DecodedInfo->InstSize})) {
+             auto Value = FEXCore::Utils::crc32(Code.data(), DecodedInfo->InstSize);
+             auto CRC = WantsDiskCachePatching ?
+                          Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, (int64_t)ExistingCodePtr, DecodedInfo->InstSize) :
+@@ -1120,6 +1123,12 @@ ContextImpl::TryCompileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_
+   {
+     FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedDiskCacheLookupTime);
+     Hit = DiskCache.Lookup(Thread, Region, GuestRIP, DiskCacheGuestCodeKey);
++    // A cached block need not check its instructions, so none runs from a page whose writes don't fault, see
++    // ExecutableRangeInfo::ValidateCode
++    if (Hit && std::ranges::any_of(Hit->GuestPages,
++                                   [&](uint64_t Page) { return SyscallHandler->QueryGuestExecutableRange(Thread, Page).ValidateCode; })) {
++      Hit.reset();
++    }
+     if (Hit && !DiskCache.IsValidating()) {
+       auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit->HostCode);
+       if (LoadedCode.BlockBegin) {
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.cpp b/FEXCore/Source/Interface/Core/DiskCache.cpp
+index 800bf5a6b..48db92330 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.cpp
++++ b/FEXCore/Source/Interface/Core/DiskCache.cpp
+@@ -1040,7 +1040,11 @@ namespace DiskCache {
+     // The check reports a change on every run, also once the code is readable again, so each hit would run the block
+     // to the check, drop it there and compile from it. Without an entry, the next compile reads the code again.
+     if (HasConstantCodeCheck) {
+-      LogMan::Msg::IFmt("DiskCache: not storing the block at {:#x}, a full SMC check couldn't read its code", GuestRIP);
++      LogMan::Msg::IFmt("DiskCache: not storing the block at {:#x}, a full SMC check couldn't read its code or found it changed", GuestRIP);
++      return false;
++    }
++    // Its checks are only needed while this process leaves the page writable, and a hit on such a page is never used
++    if (DecodedBlockInfo->InValidatedRange) {
+       return false;
+     }
+     // check for any reloc targets outside of our jurisdiction
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index ff839a5f3..c79f02abc 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -116,6 +116,7 @@ int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
+     ExecutableRangeBase = RangeInfo.Base;
+     ExecutableRangeEnd = RangeInfo.Base + RangeInfo.Size;
+     ExecutableRangeWritable = RangeInfo.Writable;
++    ExecutableRangeValidated = RangeInfo.ValidateCode;
+ 
+     if (RangeInfo.Size == 0) {
+       // Return the number of bytes that couldn't be decoded.
+@@ -124,6 +125,7 @@ int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
+ 
+     // An instruction can start in one range and end in the next
+     BlockInfo.InWritableRange |= RangeInfo.Writable;
++    InstInValidatedRange |= RangeInfo.ValidateCode;
+ 
+     uint64_t RangeRemainingSize = ExecutableRangeEnd - Address;
+     if (RemainingSize > RangeRemainingSize) {
+@@ -133,6 +135,7 @@ int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
+   }
+ 
+   BlockInfo.InWritableRange |= ExecutableRangeWritable;
++  InstInValidatedRange |= ExecutableRangeValidated;
+   // Say all bytes are readable.
+   return Size;
+ }
+@@ -1715,9 +1718,16 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+       LastFieldReadSize = 0;
+       // Cleared so that it says after the decode whether this instruction has a byte in a writable range
+       const bool WasInWritableRange = std::exchange(BlockInfo.InWritableRange, false);
++      InstInValidatedRange = false;
+       BlockIt->BlockStatus = DecodeInstruction(OpAddress);
++      // Writes to the range don't fault, so the block checks its instructions as FEX_SMCCHECKS=full does
++      if (InstInValidatedRange) {
++        BlockIt->ForceFullSMCDetection = true;
++        BlockInfo.InValidatedRange = true;
++      }
+       if (BlockInfo.InWritableRange || KeepsAllInsts) {
+         auto& Inst = FetchedInsts.emplace_back();
++        FetchedInstsSorted = false;
+         Inst.Address = OpAddress;
+         Inst.Size = std::min(InstructionSize, UnfetchedOffset);
+         Inst.Writable = BlockInfo.InWritableRange;
+@@ -1878,6 +1888,18 @@ bool Decoder::CodeMatchesDecoded(uint64_t Address, std::span<const uint8_t> Code
+   });
+ }
+ 
++bool Decoder::InstMatchesDecoded(uint64_t Address, std::span<const uint8_t> Code) {
++  // The IR of a large block checks many instructions, so they are looked up by address
++  if (!FetchedInstsSorted) {
++    std::ranges::sort(FetchedInsts, {}, &FetchedInst::Address);
++    FetchedInstsSorted = true;
++  }
++  // A decode that read the address more than once has an entry for each read, and the block was made from one of them
++  return std::ranges::all_of(std::ranges::equal_range(FetchedInsts, Address, {}, &FetchedInst::Address), [&](const FetchedInst& Inst) {
++    return Inst.Size <= Code.size() && std::memcmp(Code.data(), Inst.Bytes.data(), Inst.Size) == 0;
++  });
++}
++
+ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst) {
+   FEXCORE_PROFILE_SCOPED("DecodeInstructions");
+   BlockInfo.TotalInstructionCount = 0;
+@@ -1928,6 +1950,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
+ 
+   BlockInfo.CodePages = {CurrentCodePage};
+   BlockInfo.InWritableRange = false;
++  BlockInfo.InValidatedRange = false;
+   FetchedInsts.clear();
+   // A compile copies the guest's bytes again
+   InstBytesStart = nullptr;
+diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
+index 284432979..715eb73ec 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEXCore/Source/Interface/Core/Frontend.h
+@@ -63,6 +63,9 @@ public:
+     // Some of the decoded code lies in a writable executable range. A store into such a range can hit the running
+     // code, and inline SMC handling then applies to the whole compiled unit, not only to the block that holds the page.
+     bool InWritableRange {};
++    // Some of the decoded code lies in a range whose code is validated, see ExecutableRangeInfo::ValidateCode. The
++    // blocks with an instruction there have ForceFullSMCDetection.
++    bool InValidatedRange {};
+     fextl::vector<DecodedBlocks> Blocks;
+     fextl::set<uint64_t> EntryPoints;
+     fextl::set<uint64_t> CodePages; // Start addresses of all pages touching the block
+@@ -105,6 +108,10 @@ public:
+   // decoder read it. The decoder keeps all instructions for this only while the disk cache is written.
+   bool CodeMatchesDecoded(uint64_t Address, std::span<const uint8_t> Code) const;
+ 
++  // Whether Code, a copy of the guest's memory at Address, holds what the decoder read of each instruction it decoded
++  // at Address. An instruction it didn't keep, see FetchedInst, lies in a range the guest can't write to.
++  bool InstMatchesDecoded(uint64_t Address, std::span<const uint8_t> Code);
++
+ private:
+   // To pass any information from instruction prefixes
+   // down into the actual instruction handling machinery.
+@@ -171,6 +178,9 @@ private:
+   uint64_t ExecutableRangeBase {};
+   uint64_t ExecutableRangeEnd {};
+   bool ExecutableRangeWritable {};
++  bool ExecutableRangeValidated {};
++  // Whether a byte of the instruction being decoded lies in a validated range
++  bool InstInValidatedRange {};
+   bool HitNonExecutableRange {};
+   bool HitBadRelocation {};
+   uint32_t HitBreakpoint {~0U};
+@@ -227,6 +237,8 @@ private:
+     std::array<uint8_t, MAX_INST_SIZE> Bytes;
+   };
+   fextl::vector<FetchedInst> FetchedInsts;
++  // Whether FetchedInsts is sorted by Address, see InstMatchesDecoded
++  bool FetchedInstsSorted {};
+ 
+   // This is for multiblock data tracking
+   uint64_t EntryPoint {};
+diff --git a/FEXCore/include/FEXCore/HLE/SyscallHandler.h b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+index 0ba0218e3..7f159716b 100644
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -21,6 +21,8 @@ struct ExecutableRangeInfo {
+   uint64_t Base;
+   uint64_t Size;
+   bool Writable;
++  // Writes to the range don't fault, so code compiled from it checks each instruction before it runs it
++  bool ValidateCode {};
+ };
+ 
+ class SyscallHandler;
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 60731d9a8..c15739072 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -89,6 +89,7 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
+       if (!ProtIsWritable(Prot) && CodeLockHeld && GuestQueriesFixed) {
+         // FixMemoryInfo gives this process's queries the guest's protection, so this is the guest's own RX
+         RWXIntervals.Remove(ProtInterval);
++        ForgetValidatedPages(ProtInterval);
+         TrappedIntervals.Remove(ProtInterval);
+         OtherProtectedIntervals.Remove(ProtInterval);
+       } else if (!ProtIsWritable(Prot) && CodeLockHeld) {
+@@ -100,6 +101,7 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
+           const auto End = Query.Size ? std::min<uint64_t>(ProtInterval.End, Begin + Query.Size) : ProtInterval.End;
+           if (!Query.Enclosed) {
+             RWXIntervals.Remove({Begin, End});
++            ForgetValidatedPages({Begin, End});
+           }
+           Begin = End;
+         }
+@@ -108,6 +110,7 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
+     } else if (XIntervals.Intersect(ProtInterval)) {
+       XIntervals.Remove(ProtInterval);
+       RWXIntervals.Remove(ProtInterval);
++      ForgetValidatedPages(ProtInterval);
+       TrappedIntervals.Remove(ProtInterval);
+       OtherProtectedIntervals.Remove(ProtInterval);
+       if (DEPDisabled) {
+@@ -180,6 +183,7 @@ void InvalidationTracker::HandleCrossProcessProtectNotification(uint64_t Address
+               OtherProtectedIntervals.Remove({Page, End});
+             } else {
+               RWXIntervals.Remove({Page, End});
++              ForgetValidatedPages({Page, End});
+               TrappedIntervals.Remove({Page, End});
+             }
+             Page = End;
+@@ -336,6 +340,7 @@ void InvalidationTracker::HandleProcessExecuteFlagsChange(ULONG Flags) {
+     for (const auto& Interval : DEPPromotedIntervals) {
+       XIntervals.Remove(Interval);
+       RWXIntervals.Remove(Interval);
++      ForgetValidatedPages(Interval);
+       TrappedIntervals.Remove(Interval);
+       OtherProtectedIntervals.Remove(Interval);
+     }
+@@ -415,6 +420,7 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
+     std::unique_lock Lock(IntervalsLock);
+     XIntervals.Remove({SectionBase, SectionBase + SectionSize});
+     RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
++    ForgetValidatedPages({SectionBase, SectionBase + SectionSize});
+     TrappedIntervals.Remove({SectionBase, SectionBase + SectionSize});
+     OtherProtectedIntervals.Remove({SectionBase, SectionBase + SectionSize});
+     ForgetFetchFaultPages(SectionBase, SectionBase + SectionSize);
+@@ -461,6 +467,7 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
+     }
+     XIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+     RWXIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
++    ForgetValidatedPages({AlignedBase, AlignedBase + AlignedSize});
+     TrappedIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+     OtherProtectedIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+     ForgetFetchFaultPages(AlignedBase, AlignedBase + AlignedSize);
+@@ -520,7 +527,8 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
+     {
+       std::scoped_lock Lock(CTX.GetCodeInvalidationMutex());
+ 
+-      InvalidateIntervalInternalLocked(FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE);
++      const auto Page = FaultAddress & FEXCore::Utils::FEX_PAGE_MASK;
++      InvalidateIntervalInternalLocked(Page, FEXCore::Utils::FEX_PAGE_SIZE);
+ 
+       // Invalidate, then unprotect the faulting page with the compilation lock held to ensure that any racing invalidations are not dropped.
+       const auto Untrap = [FaultAddress](ULONG Prot) {
+@@ -534,6 +542,14 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
+       if (!Untrap(UntrapProt) && !Untrap(UntrapProt == PAGE_READWRITE ? PAGE_WRITECOPY : PAGE_EXECUTE_WRITECOPY)) {
+         return false;
+       }
++
++      // The page has no code now, and no compile runs until the mutex is released, see ValidatedIntervals
++      std::unique_lock IntervalsGuard(IntervalsLock);
++      if (RWXIntervals.Query(FaultAddress).Enclosed && CountWriteFault(FaultAddress)) {
++        LogMan::Msg::DFmt("Checking code instead of trapping writes: {:X} - {:X}", Page, Page + FEXCore::Utils::FEX_PAGE_SIZE);
++        ValidatedIntervals.Insert({Page, Page + FEXCore::Utils::FEX_PAGE_SIZE});
++        WriteFaults.erase(Page);
++      }
+     }
+     DetectMonoBackpatcherBlock(Thread, HostPc);
+     return true;
+@@ -607,6 +623,39 @@ void InvalidationTracker::ForgetFetchFaultPages(uint64_t Begin, uint64_t End) {
+   FetchFaultPages.erase(FetchFaultPages.lower_bound(Begin), FetchFaultPages.lower_bound(End));
+ }
+ 
++void InvalidationTracker::ForgetValidatedPages(FEXCore::IntervalList<uint64_t>::Interval Range) {
++  ValidatedIntervals.Remove(Range);
++  WriteFaults.erase(WriteFaults.lower_bound(Range.Offset & FEXCore::Utils::FEX_PAGE_MASK), WriteFaults.lower_bound(Range.End));
++}
++
++// A page stops being trapped once writes to addresses of it that faulted before fault ValidateRepeats times within
++// ValidateWindowMs, as data that shares its page with code does. Each fault costs about 30 us on an M5 Max: the
++// exception, the untrap, the invalidation and the compile that traps the page again. So the page is left writable once
++// its faults cost about 4 ms in a second. The checks of its code then cost little: a loop of 4000 instructions took
++// 0.69 us on such a page and 0.67 us in a page that is never written. Faults at addresses that didn't fault before
++// don't count: a guest JIT that appends code to a page that already runs code keeps it trapped, and that code
++// unchecked.
++static constexpr uint32_t ValidateRepeats = 128;
++static constexpr uint64_t ValidateWindowMs = 1000;
++
++bool InvalidationTracker::CountWriteFault(uint64_t Address) {
++  auto& History = WriteFaults[Address & FEXCore::Utils::FEX_PAGE_MASK];
++  const auto Slot = (Address & ~FEXCore::Utils::FEX_PAGE_MASK) / 8;
++  if (!History.Slots.test(Slot)) {
++    History.Slots.set(Slot);
++    return false;
++  }
++  // Read with IntervalsLock held, so the counts of a page see the time go forward
++  LARGE_INTEGER Now, Frequency;
++  NtQueryPerformanceCounter(&Now, &Frequency);
++  const uint64_t Ticks = Now.QuadPart;
++  if (!History.Repeats || Ticks - History.WindowStart > ValidateWindowMs * Frequency.QuadPart / 1000) {
++    History.WindowStart = Ticks;
++    History.Repeats = 0;
++  }
++  return ++History.Repeats >= ValidateRepeats;
++}
++
+ InvalidationTracker::FetchFault InvalidationTracker::HandleFetchFault(uint64_t Address, FetchRetry& LastRetry) {
+   const auto Page = Address & FEXCore::Utils::FEX_PAGE_MASK;
+ 
+@@ -698,7 +747,23 @@ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRangeLocke
+   const auto XResult = XIntervals.Query(Address);
+   const auto RWXResult = RWXIntervals.Query(Address);
+   if (RWXResult.Enclosed) {
+-    return {RWXResult.Interval.Offset, RWXResult.Interval.End - RWXResult.Interval.Offset, true};
++    auto Begin = RWXResult.Interval.Offset;
++    auto End = RWXResult.Interval.End;
++    // A range is either validated or not throughout, so the validated pages cut the interval
++    if (ValidatedIntervals.Intersect(RWXResult.Interval)) {
++      const auto Validated = ValidatedIntervals.Query(Address);
++      if (Validated.Enclosed) {
++        Begin = std::max(Begin, Validated.Interval.Offset);
++        End = std::min(End, Validated.Interval.End);
++        return {Begin, End - Begin, true, true};
++      }
++      // Validated pages can come before Address too, so the range starts at its page
++      Begin = std::max(Begin, Address & FEXCore::Utils::FEX_PAGE_MASK);
++      if (Validated.Size) {
++        End = std::min(End, Validated.Interval.Offset);
++      }
++    }
++    return {Begin, End - Begin, true};
+   } else if (RWXResult.Size && RWXResult.Size < XResult.Size) {
+     return {XResult.Interval.Offset, RWXResult.Interval.Offset - XResult.Interval.Offset, false};
+   }
+@@ -898,21 +963,36 @@ bool InvalidationTracker::ProtectRWXIntervalsLocked(uint64_t Address, uint64_t S
+           ProtectWith(UntrapProt == PAGE_READWRITE ? PAGE_WRITECOPY : PAGE_EXECUTE_WRITECOPY);
+         }
+       };
++      const auto ProtectPart = [&](uint64_t PartBase, uint64_t PartEnd) {
++        if (!ForWriteLocked) {
++          std::scoped_lock TrappedLock(TrappedIntervalsLock);
++          TrappedIntervals.Insert({PartBase & FEXCore::Utils::FEX_PAGE_MASK, PartEnd});
++          // Before the protect, whose syscall orders it before any query that sees the trap
++          AnyTrapped.store(true, std::memory_order_relaxed);
++        }
++        if (ForWriteLocked || UntrackedWrites.empty()) {
++          Protect(PartBase, PartEnd);
++        } else {
++          // Pages an untracked write is filling stay writable until it ends, see BeginUntrackedWrite
++          for (auto Page = PartBase & FEXCore::Utils::FEX_PAGE_MASK; Page < PartEnd; Page += FEXCore::Utils::FEX_PAGE_SIZE) {
++            if (std::ranges::none_of(UntrackedWrites, [Page](const auto& Write) { return Page >= Write.first && Page < Write.second; })) {
++              Protect(std::max(Page, PartBase), std::min(Page + FEXCore::Utils::FEX_PAGE_SIZE, PartEnd));
++            }
++          }
++        }
++      };
+       const auto ChunkEnd = std::min(End, Address + Query.Size);
+-      if (!ForWriteLocked) {
+-        std::scoped_lock TrappedLock(TrappedIntervalsLock);
+-        TrappedIntervals.Insert({Address & FEXCore::Utils::FEX_PAGE_MASK, ChunkEnd});
+-        // Before the protect, whose syscall orders it before any query that sees the trap
+-        AnyTrapped.store(true, std::memory_order_relaxed);
+-      }
+-      if (ForWriteLocked || UntrackedWrites.empty()) {
+-        Protect(Address, ChunkEnd);
++      if (ForWriteLocked) {
++        ProtectPart(Address, ChunkEnd);
+       } else {
+-        // Pages an untracked write is filling stay writable until it ends, see BeginUntrackedWrite
+-        for (auto Page = Address & FEXCore::Utils::FEX_PAGE_MASK; Page < ChunkEnd; Page += FEXCore::Utils::FEX_PAGE_SIZE) {
+-          if (std::ranges::none_of(UntrackedWrites, [Page](const auto& Write) { return Page >= Write.first && Page < Write.second; })) {
+-            Protect(std::max(Page, Address), std::min(Page + FEXCore::Utils::FEX_PAGE_SIZE, ChunkEnd));
++        // Validated pages stay writable, see ValidatedIntervals
++        for (auto PartBase = Address; PartBase < ChunkEnd;) {
++          const auto Validated = ValidatedIntervals.Query(PartBase);
++          const auto PartEnd = Validated.Size ? std::min<uint64_t>(ChunkEnd, PartBase + Validated.Size) : ChunkEnd;
++          if (!Validated.Enclosed) {
++            ProtectPart(PartBase, PartEnd);
+           }
++          PartBase = PartEnd;
+         }
+       }
+     } else if (!Query.Size) {
+diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
+index b32d8a8e2..b97424a2b 100644
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -2,10 +2,12 @@
+ #pragma once
+ 
+ #include <FEXCore/Utils/IntervalList.h>
++#include <FEXCore/Utils/TypeDefines.h>
+ #include <FEXCore/HLE/SyscallHandler.h>
+ #include <FEXCore/fextl/map.h>
+ #include <FEXCore/fextl/vector.h>
+ #include <atomic>
++#include <bitset>
+ #include <mutex>
+ #include <shared_mutex>
+ #include <unordered_map>
+@@ -81,6 +83,8 @@ public:
+   // write to memory this returns false for can't affect any code.
+   bool OverlapsExecutableInterval(uint64_t Address, uint64_t Size);
+   void ReprotectRWXIntervals(uint64_t Address, uint64_t Size);
++  // Makes a page FEX trapped writable again after a write fault. A page whose writes keep faulting, see CountWriteFault,
++  // isn't trapped again: code compiled from it checks its instructions instead.
+   bool HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t FaultAddress);
+ 
+   // Invalidates code in the input interval and unprotects any RWX intervals in it, which code compiled from it then
+@@ -120,6 +124,11 @@ private:
+   FEXCore::HLE::ExecutableRangeInfo QueryExecutableRangeLocked(uint64_t Address);
+   bool ProtIsEffectivelyExecutable(ULONG Prot) const;
+   void ForgetFetchFaultPages(uint64_t Begin, uint64_t End);
++  // Called wherever a range leaves RWXIntervals, as ValidatedIntervals and WriteFaults only hold pages of it
++  void ForgetValidatedPages(FEXCore::IntervalList<uint64_t>::Interval Range);
++  // Records a write fault at Address and returns whether its page now goes into ValidatedIntervals. Called with
++  // IntervalsLock held.
++  bool CountWriteFault(uint64_t Address);
+ 
+   void DetectMonoBackpatcherBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC);
+   void DisableSMCDetection();
+@@ -173,6 +182,22 @@ private:
+   fextl::map<uint64_t, uint64_t> FetchFaultPages;
+   uint64_t FetchFaultGeneration {};
+ 
++  // The pages of RWXIntervals that FEX leaves writable for good, as their writes kept faulting. Every block compiled
++  // from them checks its instructions before it runs them (ValidateCode), so a write needs no fault. A page goes in with
++  // the code invalidation mutex held exclusively, after its code was invalidated, so no block that skips the checks is
++  // left or being compiled. It leaves with RWXIntervals, before its code is invalidated, so the blocks that check
++  // themselves go too. Protected by IntervalsLock.
++  FEXCore::IntervalList<uint64_t> ValidatedIntervals;
++  // The write faults of each page of RWXIntervals that took one, see CountWriteFault. Protected by IntervalsLock.
++  struct WriteFaultHistory {
++    // The 8-byte slots of the page that took a write fault
++    std::bitset<FEXCore::Utils::FEX_PAGE_SIZE / 8> Slots;
++    // When the current window of repeated faults started, in performance counter ticks, and how many it has
++    uint64_t WindowStart {};
++    uint32_t Repeats {};
++  };
++  fextl::map<uint64_t, WriteFaultHistory> WriteFaults;
++
+   bool MonoBackpatcherDetectionPending {false};
+   uint64_t MonoBase {0};
+   uint64_t MonoEnd {0};

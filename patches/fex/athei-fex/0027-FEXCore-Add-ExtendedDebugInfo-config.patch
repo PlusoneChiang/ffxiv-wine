@@ -1,0 +1,60 @@
+From afd83193be6fd1eb4352f347630ea6c6723d27e5 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Sun, 1 Nov 2026 00:01:04 +0800
+Subject: [PATCH 27/62] FEXCore: Add ExtendedDebugInfo config
+
+Gives every guest instruction a block tail entry without GDBSymbols,
+which also calls GDBJITRegister and that aborts in builds without GDB
+support.
+---
+ FEXCore/Source/Interface/Config/Config.json.in | 10 ++++++++++
+ FEXCore/Source/Interface/Context/Context.h     |  1 +
+ FEXCore/Source/Interface/Core/Core.cpp         |  2 +-
+ 3 files changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+index 6bd89a1e5..c80cbd5c4 100644
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -488,6 +488,16 @@
+           "Can be very slow."
+         ]
+       },
++      "ExtendedDebugInfo": {
++        "Type": "bool",
++        "Default": "false",
++        "AffectsCodeGen": "true",
++        "Desc": [
++          "Records a host to guest address entry for every guest instruction in the block tail.",
++          "By default only instructions with side effects get one.",
++          "Lets a sampling profiler attribute samples to exact guest instructions."
++        ]
++      },
+       "InjectLibSegFault": {
+         "Type": "bool",
+         "Default": "false",
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 44589f145..28a186d77 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -371,6 +371,7 @@ public:
+     FEX_CONFIG_OPT(LibraryJITNaming, LIBRARYJITNAMING);
+     FEX_CONFIG_OPT(BlockJITNaming, BLOCKJITNAMING);
+     FEX_CONFIG_OPT(GDBSymbols, GDBSYMBOLS);
++    FEX_CONFIG_OPT(ExtendedDebugInfo, EXTENDEDDEBUGINFO);
+     FEX_CONFIG_OPT(x87ReducedPrecision, X87REDUCEDPRECISION);
+     FEX_CONFIG_OPT(DisableTelemetry, DISABLETELEMETRY);
+     FEX_CONFIG_OPT(DisableVixlIndirectCalls, DISABLE_VIXL_INDIRECT_RUNTIME_CALLS);
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 8c4d4804e..7beae3f09 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -815,7 +815,7 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
+ 
+   // Generate IR + Meta Info
+   auto [IRView, TotalInstructions, TotalInstructionsLength, StartAddr, Length, NeedsAddGuestCodeRanges] =
+-    GenerateIR(Thread, GuestRIP, Config.GDBSymbols(), MaxInst);
++    GenerateIR(Thread, GuestRIP, Config.GDBSymbols() || Config.ExtendedDebugInfo(), MaxInst);
+   if (!IRView) {
+     Thread->FrontendDecoder->ValidateDisownedOrFree();
+     Thread->OpDispatcher->ValidateDisownedOrFree();

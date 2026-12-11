@@ -1,0 +1,751 @@
+From 810a7d32209a405b5e8b6a2e6ce937eca775b85b Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Sat, 5 Dec 2026 00:46:46 -0500
+Subject: [PATCH 55/62] FEXCore: Store the integer indefinite value from
+ reduced precision FIST
+
+With invalid operation masked, x87 FIST, FISTP and FISTTP store the
+integer indefinite value, the lowest integer of the size, when ST0 is
+NaN or out of range. Reduced precision converted with fcvtzs, which
+gives 0 for NaN and saturates, and m16 converted to 64 bits and stored
+the low 16 bits, so 40000.0 stored 0x9c40 and 1e19 0xffff.
+
+With FRINTTS, round with frint32x or frint32z (m16, m32) and frint64x
+or frint64z (m64) before the fcvtzs, as the SSE conversions do. Those
+give the lowest integer for NaN and out of range values, which fcvtzs
+keeps. m16 then selects 0x8000 when the 32-bit result is not the sign
+extension of its low 16 bits. Without FRINTTS, the conversion compares
+with 2^31 or 2^63 and selects the indefinite value, as the SSE fallback
+does; below the range fcvtzs saturates to it already.
+
+The rounding is a vector operation, as the m64 conversion already was.
+With AFP, FPCR.NEP makes a scalar one merge into its destination, so it
+waits for the register's previous writer and independent stores run
+one after another: a scalar frint64x and fcvtzs made FISTP m64 eight
+times slower in an i686 loop.
+
+x87_integer_indefinite_f64.asm checks NaN, out of range values and the
+rounding edges for each instruction and size, m64 also on the x87
+pass's slow path. x87_integer_indefinite_f64_nofrintts.asm runs the
+same checks without FRINTTS.
+---
+ .../Core/OpcodeDispatcher/X87F64.cpp          |  27 +++-
+ FEXCore/Source/Interface/IR/IR.json           |   1 +
+ .../IR/Passes/x87StackOptimizationPass.cpp    |  42 +++--
+ .../FEX_bugs/x87_integer_indefinite_f64.asm   | 140 +++++++++++++++++
+ .../x87_integer_indefinite_f64_nofrintts.asm  | 143 ++++++++++++++++++
+ .../InstructionCountCI/FlagM/x87_f64.json     |  51 +++++--
+ unittests/InstructionCountCI/x87_f64.json     |  51 +++++--
+ 7 files changed, 408 insertions(+), 47 deletions(-)
+ create mode 100644 unittests/ASM/FEX_bugs/x87_integer_indefinite_f64.asm
+ create mode 100644 unittests/ASM/FEX_bugs/x87_integer_indefinite_f64_nofrintts.asm
+
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp
+index 3f6daf7c5..43951ebf1 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp
+@@ -134,11 +134,32 @@ void OpDispatchBuilder::FISTF64(OpcodeArgs, bool Truncate) {
+     Ref data = _ReadStackValueInt64(Truncate);
+     StoreResultFPR_WithOpSize(Op, Op->Dest, data, OpSize::i64Bit, OpSize::i8Bit);
+   } else {
++    // NaN and values out of range store the integer indefinite value, the
++    // lowest integer of the size, as x87 does with invalid operation masked.
++    // fcvtzs alone gives 0 for NaN and saturates. The rounding is a vector
++    // operation: with AFP's FPCR.NEP a scalar one merges into its
++    // destination and waits for the register's last writer.
+     Ref data = _ReadStackValue(0);
+-    if (Truncate) {
+-      data = _Float_ToGPR_ZS(Size == OpSize::i32Bit ? OpSize::i32Bit : OpSize::i64Bit, OpSize::i64Bit, data);
++    if (CTX->HostFeatures.SupportsFRINTTS) {
++      // frint32x and frint32z give -2^31 for those.
++      data = _Vector_FToISized(OpSize::i128Bit, OpSize::i64Bit, data, !Truncate, OpSize::i32Bit);
++      data = _Float_ToGPR_ZS(OpSize::i32Bit, OpSize::i64Bit, data);
+     } else {
+-      data = _Float_ToGPR_S(Size == OpSize::i32Bit ? OpSize::i32Bit : OpSize::i64Bit, OpSize::i64Bit, data);
++      if (!Truncate) {
++        data = _Vector_FToI(OpSize::i128Bit, OpSize::i64Bit, data, RoundMode::Host);
++      }
++      // Below -2^31 saturates to -2^31 already.
++      Ref Converted = _Float_ToGPR_ZS(OpSize::i32Bit, OpSize::i64Bit, data);
++      Ref MaxF = LoadAndCacheNamedVectorConstant(OpSize::i64Bit, NAMED_VECTOR_CVTMAX_F64_I32);
++      Ref Indefinite = Constant(0x8000'0000);
++      data = _Select(OpSize::i32Bit, OpSize::i64Bit, CondClass::FGT, MaxF, data, Converted, Indefinite);
++    }
++    if (Size == OpSize::i16Bit) {
++      // The 32-bit result is in range if it is the sign extension of its low
++      // 16 bits.
++      Ref Extended = _Sbfe(OpSize::i32Bit, 16, 0, data);
++      Ref Indefinite = Constant(0x8000);
++      data = _Select(OpSize::i32Bit, OpSize::i32Bit, CondClass::EQ, data, Extended, data, Indefinite);
+     }
+     StoreResultGPR_WithOpSize(Op, Op->Dest, data, Size, OpSize::i8Bit,
+                               CTX->IsVectorAtomicTSOEnabled() ? MemoryAccessType::DEFAULT : MemoryAccessType::NONTSO);
+diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
+index d1e31c474..f14de1d9f 100644
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -3320,6 +3320,7 @@
+         "Desc": [
+           "Reduced precision only: converts the top of the stack to a 64-bit signed integer in the low 64 bits of an FPR.",
+           "Rounds with the host rounding mode, or towards zero if Truncate is set.",
++          "NaN and values out of range give the integer indefinite value, -2^63.",
+           "If the value was pushed by PushStackInt64 and not modified since, returns that integer unchanged."
+         ],
+         "DestSize": "OpSize::i64Bit",
+diff --git a/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp b/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
+index 1a3bd2bea..6a8fd001e 100644
+--- a/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
+@@ -374,6 +374,9 @@ private:
+   void StoreStackValueAtOffset_Slow(Ref Value, uint8_t Offset = 0, bool SetValid = true, Ref IntValue = nullptr, bool Single = false);
+   // Reads the top of the stack as a 64-bit integer on the slow path.
+   Ref LoadStackValueInt64_Slow(bool Truncate);
++  // Converts the 64-bit float Value to a 64-bit integer as FISTP m64 or
++  // FISTTP m64 does.
++  Ref ConvertToInt64(Ref Value, bool Truncate);
+   // Update Top value in slow path for a pop
+   void UpdateTopForPop_Slow(bool InvalidateTag = true);
+   void UpdateTopForPush_Slow();
+@@ -933,19 +936,34 @@ inline void X87StackOptimization::StoreStackValueAtOffset_Slow(Ref Value, uint8_
+   }
+ }
+ 
+-Ref X87StackOptimization::LoadStackValueInt64_Slow(bool Truncate) {
+-  const auto Convert = [&](Ref Value) -> Ref {
+-    if (Truncate) {
+-      return IREmit->_Vector_FToZS(OpSize::i128Bit, OpSize::i64Bit, Value);
+-    }
+-    return IREmit->_Vector_FToS(OpSize::i128Bit, OpSize::i64Bit, Value);
+-  };
++Ref X87StackOptimization::ConvertToInt64(Ref Value, bool Truncate) {
++  // NaN and values out of range give the integer indefinite value, -2^63, as
++  // x87 does with invalid operation masked. fcvtzs alone gives 0 for NaN and
++  // saturates; frint64x and frint64z give -2^63 for those. The operations are
++  // vector ones: with AFP's FPCR.NEP a scalar one merges into its destination
++  // and waits for the register's last writer.
++  if (Features.SupportsFRINTTS) {
++    Ref Rounded = IREmit->_Vector_FToISized(OpSize::i128Bit, OpSize::i64Bit, Value, !Truncate, OpSize::i64Bit);
++    return IREmit->_Vector_FToZS(OpSize::i128Bit, OpSize::i64Bit, Rounded);
++  }
++
++  if (!Truncate) {
++    Value = IREmit->_Vector_FToI(OpSize::i128Bit, OpSize::i64Bit, Value, RoundMode::Host);
++  }
++  // Below -2^63 saturates to -2^63 already.
++  Ref Converted = IREmit->_Vector_FToZS(OpSize::i128Bit, OpSize::i64Bit, Value);
++  Ref MaxF = IREmit->_LoadNamedVectorConstant(OpSize::i128Bit, NamedVectorConstant::NAMED_VECTOR_CVTMAX_F64_I64);
++  Ref InRange = IREmit->_VFCMPGT(OpSize::i128Bit, OpSize::i64Bit, MaxF, Value);
++  Ref Indefinite = IREmit->_VCastFromGPR(OpSize::i64Bit, OpSize::i64Bit, GetConstant(0x8000'0000'0000'0000));
++  return IREmit->_VBSL(OpSize::i64Bit, InRange, Converted, Indefinite);
++}
+ 
++Ref X87StackOptimization::LoadStackValueInt64_Slow(bool Truncate) {
+   Ref Value = LoadStackValueAtOffset_Slow();
+   Value = SubstituteDouble(Value, ToDouble(Value, TopSingleCache[0]));
+   if (FlushValuesPending[0]) {
+     // Written in this block: the slot in memory is stale.
+-    return TopIntCache[0] ? TopIntCache[0] : Convert(Value);
++    return TopIntCache[0] ? TopIntCache[0] : ConvertToInt64(Value, Truncate);
+   }
+ 
+   // The value is the one in memory, so the integer next to it describes it if
+@@ -954,7 +972,7 @@ Ref X87StackOptimization::LoadStackValueInt64_Slow(bool Truncate) {
+   Ref Int = IREmit->_LoadMemFPR(OpSize::i64Bit, GetOffsetTopAddressWithCache_Slow(0), IREmit->_InlineConstant(MMBaseOffset() + 8),
+                                 OpSize::i64Bit, MemOffsetType::SXTX, 1);
+   Ref Same = IREmit->_VFCMPEQ(OpSize::i64Bit, OpSize::i64Bit, Value, IREmit->_Vector_SToF(OpSize::i64Bit, OpSize::i64Bit, Int));
+-  return IREmit->_VBSL(OpSize::i64Bit, Same, Int, Convert(Value));
++  return IREmit->_VBSL(OpSize::i64Bit, Same, Int, ConvertToInt64(Value, Truncate));
+ }
+ 
+ inline Ref X87StackOptimization::RotateRight8(uint32_t V, Ref Amount) {
+@@ -1856,12 +1874,8 @@ void X87StackOptimization::Run(IREmitter* Emit) {
+           Result = LoadStackValueInt64_Slow(Op->Truncate);
+         } else if (Value->Source && Value->Source->Integer) {
+           Result = Value->Source->Node;
+-        } else if (Op->Truncate) {
+-          Result = IREmit->_Vector_FToZS(OpSize::i128Bit, OpSize::i64Bit,
+-                                         SubstituteDouble(Value->StackDataNode, ToDouble(Value->StackDataNode, Value->Single)));
+         } else {
+-          Result = IREmit->_Vector_FToS(OpSize::i128Bit, OpSize::i64Bit,
+-                                        SubstituteDouble(Value->StackDataNode, ToDouble(Value->StackDataNode, Value->Single)));
++          Result = ConvertToInt64(SubstituteDouble(Value->StackDataNode, ToDouble(Value->StackDataNode, Value->Single)), Op->Truncate);
+         }
+ 
+         IREmit->ReplaceUsesWithAfter(CodeNode, Result, CodeNode);
+diff --git a/unittests/ASM/FEX_bugs/x87_integer_indefinite_f64.asm b/unittests/ASM/FEX_bugs/x87_integer_indefinite_f64.asm
+new file mode 100644
+index 000000000..747e01392
+--- /dev/null
++++ b/unittests/ASM/FEX_bugs/x87_integer_indefinite_f64.asm
+@@ -0,0 +1,140 @@
++%ifdef CONFIG
++{
++  "Env": { "FEX_X87REDUCEDPRECISION" : "1" },
++  "RegData": {
++    "XMM0": ["0x8000000000000000", "0x8000000000000000"],
++    "XMM1": ["0x8000000000000000", "0x8000000000000000"],
++    "XMM2": ["0x8000000000000000", "0x8000000000000000"],
++    "XMM3": ["0x8000000080000000", "0x8000000080000000"],
++    "XMM4": ["0x8000000080000000", "0x8000000080000000"],
++    "XMM5": ["0x8000000080000000", "0x7fffffff80000000"],
++    "XMM6": ["0x8000800080008000", "0x8000800080008000"],
++    "XMM7": ["0x7fff800080008000", "0x0000000000000000"],
++    "XMM8": ["0x8000000000000000", "0x8000000000000000"],
++    "XMM9": ["0x8000000000000000", "0x8000000000000000"]
++  }
++}
++%endif
++
++; x87_integer_indefinite.asm at reduced precision, with NaN, and with FIST,
++; FISTP and FISTTP. NaN and values out of range store the integer indefinite
++; value, the lowest integer of the size. FEX converted them with fcvtzs, which
++; gives 0 for NaN and saturates. The last value of each 16-bit and 32-bit group
++; rounds to nearest out of range but truncates into it.
++
++%macro fist_pop 3
++  fld qword [rel %3]
++  %1 %2 [rdi]
++  fstp st0
++  add rdi, %{2}_size
++%endmacro
++
++%macro fistp_one 3
++  fld qword [rel %3]
++  %1 %2 [rdi]
++  add rdi, %{2}_size
++%endmacro
++
++; The fld in a block before the store, so that the x87 pass reads the value
++; on its slow path.
++%macro fistp_slow 3
++  fld qword [rel %3]
++  jmp %%store
++%%store:
++  %1 %2 [rdi]
++  add rdi, %{2}_size
++%endmacro
++
++word_size equ 2
++dword_size equ 4
++qword_size equ 8
++
++fninit
++
++; 64-bit, 6 values
++lea rdi, [rel .res64]
++fistp_one fistp, qword, .nan
++fistp_one fistp, qword, .big64
++fistp_one fistp, qword, .small64
++fistp_one fisttp, qword, .nan
++fistp_one fisttp, qword, .big64
++fistp_one fisttp, qword, .small64
++
++; 32-bit, 12 values
++lea rdi, [rel .res32]
++fist_pop fist, dword, .nan
++fist_pop fist, dword, .big32
++fist_pop fist, dword, .small64
++fist_pop fist, dword, .edge32
++fistp_one fistp, dword, .nan
++fistp_one fistp, dword, .big32
++fistp_one fistp, dword, .small64
++fistp_one fistp, dword, .edge32
++fistp_one fisttp, dword, .nan
++fistp_one fisttp, dword, .big32
++fistp_one fisttp, dword, .small64
++fistp_one fisttp, dword, .edge32
++
++; 16-bit, 12 values
++lea rdi, [rel .res16]
++fist_pop fist, word, .nan
++fist_pop fist, word, .big16
++fist_pop fist, word, .small16
++fist_pop fist, word, .edge16
++fistp_one fistp, word, .nan
++fistp_one fistp, word, .big16
++fistp_one fistp, word, .small16
++fistp_one fistp, word, .edge16
++fistp_one fisttp, word, .nan
++fistp_one fisttp, word, .big16
++fistp_one fisttp, word, .small16
++fistp_one fisttp, word, .edge16
++
++; 64-bit on the slow path, 4 values
++lea rdi, [rel .res64_slow]
++fistp_slow fistp, qword, .nan
++fistp_slow fistp, qword, .big64
++fistp_slow fisttp, qword, .nan
++fistp_slow fisttp, qword, .big64
++
++movdqu xmm0, [rel .res64]
++movdqu xmm1, [rel .res64 + 16]
++movdqu xmm2, [rel .res64 + 32]
++movdqu xmm3, [rel .res32]
++movdqu xmm4, [rel .res32 + 16]
++movdqu xmm5, [rel .res32 + 32]
++movdqu xmm6, [rel .res16]
++movdqu xmm7, [rel .res16 + 16]
++movdqu xmm8, [rel .res64_slow]
++movdqu xmm9, [rel .res64_slow + 16]
++
++hlt
++
++align 4096
++.nan:
++dq 0x7ff8000000000000
++.big64:
++dq 1.0e19
++.small64:
++dq -1.0e19
++.big32:
++dq 3.0e9
++.edge32:
++dq 2147483647.5
++.big16:
++dq 40000.0
++.small16:
++dq -40000.0
++.edge16:
++dq 32767.5
++
++align 16
++.res64:
++times 6 dq -1
++.res32:
++times 12 dd -1
++.res16:
++times 12 dw -1
++times 4 dw 0
++.res64_slow:
++times 4 dq -1
+diff --git a/unittests/ASM/FEX_bugs/x87_integer_indefinite_f64_nofrintts.asm b/unittests/ASM/FEX_bugs/x87_integer_indefinite_f64_nofrintts.asm
+new file mode 100644
+index 000000000..af105877f
+--- /dev/null
++++ b/unittests/ASM/FEX_bugs/x87_integer_indefinite_f64_nofrintts.asm
+@@ -0,0 +1,143 @@
++%ifdef CONFIG
++{
++  "Env": { "FEX_X87REDUCEDPRECISION" : "1", "FEX_HOSTFEATURES": "disablefrintts" },
++  "RegData": {
++    "XMM0": ["0x8000000000000000", "0x8000000000000000"],
++    "XMM1": ["0x8000000000000000", "0x8000000000000000"],
++    "XMM2": ["0x8000000000000000", "0x8000000000000000"],
++    "XMM3": ["0x8000000080000000", "0x8000000080000000"],
++    "XMM4": ["0x8000000080000000", "0x8000000080000000"],
++    "XMM5": ["0x8000000080000000", "0x7fffffff80000000"],
++    "XMM6": ["0x8000800080008000", "0x8000800080008000"],
++    "XMM7": ["0x7fff800080008000", "0x0000000000000000"],
++    "XMM8": ["0x8000000000000000", "0x8000000000000000"],
++    "XMM9": ["0x8000000000000000", "0x8000000000000000"]
++  }
++}
++%endif
++
++; x87_integer_indefinite.asm at reduced precision, with NaN, and with FIST,
++; FISTP and FISTTP. NaN and values out of range store the integer indefinite
++; value, the lowest integer of the size. FEX converted them with fcvtzs, which
++; gives 0 for NaN and saturates. The last value of each 16-bit and 32-bit group
++; rounds to nearest out of range but truncates into it.
++;
++; x87_integer_indefinite_f64.asm without FRINTTS: the conversions compare with
++; 2^31 and 2^63 and select the integer indefinite value.
++
++%macro fist_pop 3
++  fld qword [rel %3]
++  %1 %2 [rdi]
++  fstp st0
++  add rdi, %{2}_size
++%endmacro
++
++%macro fistp_one 3
++  fld qword [rel %3]
++  %1 %2 [rdi]
++  add rdi, %{2}_size
++%endmacro
++
++; The fld in a block before the store, so that the x87 pass reads the value
++; on its slow path.
++%macro fistp_slow 3
++  fld qword [rel %3]
++  jmp %%store
++%%store:
++  %1 %2 [rdi]
++  add rdi, %{2}_size
++%endmacro
++
++word_size equ 2
++dword_size equ 4
++qword_size equ 8
++
++fninit
++
++; 64-bit, 6 values
++lea rdi, [rel .res64]
++fistp_one fistp, qword, .nan
++fistp_one fistp, qword, .big64
++fistp_one fistp, qword, .small64
++fistp_one fisttp, qword, .nan
++fistp_one fisttp, qword, .big64
++fistp_one fisttp, qword, .small64
++
++; 32-bit, 12 values
++lea rdi, [rel .res32]
++fist_pop fist, dword, .nan
++fist_pop fist, dword, .big32
++fist_pop fist, dword, .small64
++fist_pop fist, dword, .edge32
++fistp_one fistp, dword, .nan
++fistp_one fistp, dword, .big32
++fistp_one fistp, dword, .small64
++fistp_one fistp, dword, .edge32
++fistp_one fisttp, dword, .nan
++fistp_one fisttp, dword, .big32
++fistp_one fisttp, dword, .small64
++fistp_one fisttp, dword, .edge32
++
++; 16-bit, 12 values
++lea rdi, [rel .res16]
++fist_pop fist, word, .nan
++fist_pop fist, word, .big16
++fist_pop fist, word, .small16
++fist_pop fist, word, .edge16
++fistp_one fistp, word, .nan
++fistp_one fistp, word, .big16
++fistp_one fistp, word, .small16
++fistp_one fistp, word, .edge16
++fistp_one fisttp, word, .nan
++fistp_one fisttp, word, .big16
++fistp_one fisttp, word, .small16
++fistp_one fisttp, word, .edge16
++
++; 64-bit on the slow path, 4 values
++lea rdi, [rel .res64_slow]
++fistp_slow fistp, qword, .nan
++fistp_slow fistp, qword, .big64
++fistp_slow fisttp, qword, .nan
++fistp_slow fisttp, qword, .big64
++
++movdqu xmm0, [rel .res64]
++movdqu xmm1, [rel .res64 + 16]
++movdqu xmm2, [rel .res64 + 32]
++movdqu xmm3, [rel .res32]
++movdqu xmm4, [rel .res32 + 16]
++movdqu xmm5, [rel .res32 + 32]
++movdqu xmm6, [rel .res16]
++movdqu xmm7, [rel .res16 + 16]
++movdqu xmm8, [rel .res64_slow]
++movdqu xmm9, [rel .res64_slow + 16]
++
++hlt
++
++align 4096
++.nan:
++dq 0x7ff8000000000000
++.big64:
++dq 1.0e19
++.small64:
++dq -1.0e19
++.big32:
++dq 3.0e9
++.edge32:
++dq 2147483647.5
++.big16:
++dq 40000.0
++.small16:
++dq -40000.0
++.edge16:
++dq 32767.5
++
++align 16
++.res64:
++times 6 dq -1
++.res32:
++times 12 dd -1
++.res16:
++times 12 dw -1
++times 4 dw 0
++.res64_slow:
++times 4 dq -1
+diff --git a/unittests/InstructionCountCI/FlagM/x87_f64.json b/unittests/InstructionCountCI/FlagM/x87_f64.json
+index 9815683f2..5aebeaa31 100644
+--- a/unittests/InstructionCountCI/FlagM/x87_f64.json
++++ b/unittests/InstructionCountCI/FlagM/x87_f64.json
+@@ -3749,7 +3749,7 @@
+       ]
+     },
+     "fisttp dword [rax]": {
+-      "ExpectedInstructionCount": 13,
++      "ExpectedInstructionCount": 14,
+       "Comment": [
+         "0xdb !11b /1"
+       ],
+@@ -3757,6 +3757,7 @@
+         "ldrb w20, [x28, #1051]",
+         "add x21, x28, x20, lsl #4",
+         "ldr d2, [x21, #1056]",
++        "frint32z v2.2d, v2.2d",
+         "fcvtzs w21, d2",
+         "str w21, [x4]",
+         "add w21, w20, #0x1 (1)",
+@@ -3778,8 +3779,8 @@
+         "ldrb w20, [x28, #1051]",
+         "add x20, x28, x20, lsl #4",
+         "ldr d2, [x20, #1056]",
+-        "frinti d0, d2",
+-        "fcvtzs w20, d0",
++        "frint32x v2.2d, v2.2d",
++        "fcvtzs w20, d2",
+         "str w20, [x4]"
+       ]
+     },
+@@ -3792,8 +3793,8 @@
+         "ldrb w20, [x28, #1051]",
+         "add x21, x28, x20, lsl #4",
+         "ldr d2, [x21, #1056]",
+-        "frinti d0, d2",
+-        "fcvtzs w21, d0",
++        "frint32x v2.2d, v2.2d",
++        "fcvtzs w21, d2",
+         "str w21, [x4]",
+         "add w21, w20, #0x1 (1)",
+         "and w21, w21, #0x7",
+@@ -6021,7 +6022,7 @@
+       ]
+     },
+     "fisttp qword [rax]": {
+-      "ExpectedInstructionCount": 17,
++      "ExpectedInstructionCount": 18,
+       "Comment": [
+         "0xdd !11b /1"
+       ],
+@@ -6032,6 +6033,7 @@
+         "ldr d3, [x21, #1064]",
+         "scvtf d4, d3",
+         "fcmeq d4, d2, d4",
++        "frint64z v2.2d, v2.2d",
+         "fcvtzs v2.2d, v2.2d",
+         "bsl v4.8b, v3.8b, v2.8b",
+         "str d4, [x4]",
+@@ -8982,7 +8984,7 @@
+       ]
+     },
+     "fisttp word [rax]": {
+-      "ExpectedInstructionCount": 13,
++      "ExpectedInstructionCount": 20,
+       "Comment": [
+         "0xdf !11b /1"
+       ],
+@@ -8990,10 +8992,17 @@
+         "ldrb w20, [x28, #1051]",
+         "add x21, x28, x20, lsl #4",
+         "ldr d2, [x21, #1056]",
+-        "fcvtzs x21, d2",
++        "frint32z v2.2d, v2.2d",
++        "fcvtzs w21, d2",
++        "sxth w22, w21",
++        "mov w23, #0x8000",
++        "mrs x24, nzcv",
++        "cmp w21, w22",
++        "csel w21, w21, w23, eq",
+         "strh w21, [x4]",
+         "add w21, w20, #0x1 (1)",
+         "and w21, w21, #0x7",
++        "msr nzcv, x24",
+         "strb w21, [x28, #1051]",
+         "ldrb w21, [x28, #1202]",
+         "mov w22, #0x1",
+@@ -9003,7 +9012,7 @@
+       ]
+     },
+     "fist word [rax]": {
+-      "ExpectedInstructionCount": 6,
++      "ExpectedInstructionCount": 12,
+       "Comment": [
+         "0xdf !11b /2"
+       ],
+@@ -9011,13 +9020,19 @@
+         "ldrb w20, [x28, #1051]",
+         "add x20, x28, x20, lsl #4",
+         "ldr d2, [x20, #1056]",
+-        "frinti d0, d2",
+-        "fcvtzs x20, d0",
+-        "strh w20, [x4]"
++        "frint32x v2.2d, v2.2d",
++        "fcvtzs w20, d2",
++        "sxth w21, w20",
++        "mov w22, #0x8000",
++        "mrs x23, nzcv",
++        "cmp w20, w21",
++        "csel w20, w20, w22, eq",
++        "strh w20, [x4]",
++        "msr nzcv, x23"
+       ]
+     },
+     "fistp word [rax]": {
+-      "ExpectedInstructionCount": 14,
++      "ExpectedInstructionCount": 20,
+       "Comment": [
+         "0xdf !11b /3"
+       ],
+@@ -9025,11 +9040,17 @@
+         "ldrb w20, [x28, #1051]",
+         "add x21, x28, x20, lsl #4",
+         "ldr d2, [x21, #1056]",
+-        "frinti d0, d2",
+-        "fcvtzs x21, d0",
++        "frint32x v2.2d, v2.2d",
++        "fcvtzs w21, d2",
++        "sxth w22, w21",
++        "mov w23, #0x8000",
++        "mrs x24, nzcv",
++        "cmp w21, w22",
++        "csel w21, w21, w23, eq",
+         "strh w21, [x4]",
+         "add w21, w20, #0x1 (1)",
+         "and w21, w21, #0x7",
++        "msr nzcv, x24",
+         "strb w21, [x28, #1051]",
+         "ldrb w21, [x28, #1202]",
+         "mov w22, #0x1",
+diff --git a/unittests/InstructionCountCI/x87_f64.json b/unittests/InstructionCountCI/x87_f64.json
+index 350a07bb6..35500d587 100644
+--- a/unittests/InstructionCountCI/x87_f64.json
++++ b/unittests/InstructionCountCI/x87_f64.json
+@@ -3770,7 +3770,7 @@
+       ]
+     },
+     "fisttp dword [rax]": {
+-      "ExpectedInstructionCount": 13,
++      "ExpectedInstructionCount": 14,
+       "Comment": [
+         "0xdb !11b /1"
+       ],
+@@ -3778,6 +3778,7 @@
+         "ldrb w20, [x28, #1051]",
+         "add x21, x28, x20, lsl #4",
+         "ldr d2, [x21, #1056]",
++        "frint32z v2.2d, v2.2d",
+         "fcvtzs w21, d2",
+         "str w21, [x4]",
+         "add w21, w20, #0x1 (1)",
+@@ -3799,8 +3800,8 @@
+         "ldrb w20, [x28, #1051]",
+         "add x20, x28, x20, lsl #4",
+         "ldr d2, [x20, #1056]",
+-        "frinti d0, d2",
+-        "fcvtzs w20, d0",
++        "frint32x v2.2d, v2.2d",
++        "fcvtzs w20, d2",
+         "str w20, [x4]"
+       ]
+     },
+@@ -3813,8 +3814,8 @@
+         "ldrb w20, [x28, #1051]",
+         "add x21, x28, x20, lsl #4",
+         "ldr d2, [x21, #1056]",
+-        "frinti d0, d2",
+-        "fcvtzs w21, d0",
++        "frint32x v2.2d, v2.2d",
++        "fcvtzs w21, d2",
+         "str w21, [x4]",
+         "add w21, w20, #0x1 (1)",
+         "and w21, w21, #0x7",
+@@ -6060,7 +6061,7 @@
+       ]
+     },
+     "fisttp qword [rax]": {
+-      "ExpectedInstructionCount": 17,
++      "ExpectedInstructionCount": 18,
+       "Comment": [
+         "0xdd !11b /1"
+       ],
+@@ -6071,6 +6072,7 @@
+         "ldr d3, [x21, #1064]",
+         "scvtf d4, d3",
+         "fcmeq d4, d2, d4",
++        "frint64z v2.2d, v2.2d",
+         "fcvtzs v2.2d, v2.2d",
+         "bsl v4.8b, v3.8b, v2.8b",
+         "str d4, [x4]",
+@@ -9040,7 +9042,7 @@
+       ]
+     },
+     "fisttp word [rax]": {
+-      "ExpectedInstructionCount": 13,
++      "ExpectedInstructionCount": 20,
+       "Comment": [
+         "0xdf !11b /1"
+       ],
+@@ -9048,10 +9050,17 @@
+         "ldrb w20, [x28, #1051]",
+         "add x21, x28, x20, lsl #4",
+         "ldr d2, [x21, #1056]",
+-        "fcvtzs x21, d2",
++        "frint32z v2.2d, v2.2d",
++        "fcvtzs w21, d2",
++        "sxth w22, w21",
++        "mov w23, #0x8000",
++        "mrs x24, nzcv",
++        "cmp w21, w22",
++        "csel w21, w21, w23, eq",
+         "strh w21, [x4]",
+         "add w21, w20, #0x1 (1)",
+         "and w21, w21, #0x7",
++        "msr nzcv, x24",
+         "strb w21, [x28, #1051]",
+         "ldrb w21, [x28, #1202]",
+         "mov w22, #0x1",
+@@ -9061,7 +9070,7 @@
+       ]
+     },
+     "fist word [rax]": {
+-      "ExpectedInstructionCount": 6,
++      "ExpectedInstructionCount": 12,
+       "Comment": [
+         "0xdf !11b /2"
+       ],
+@@ -9069,13 +9078,19 @@
+         "ldrb w20, [x28, #1051]",
+         "add x20, x28, x20, lsl #4",
+         "ldr d2, [x20, #1056]",
+-        "frinti d0, d2",
+-        "fcvtzs x20, d0",
+-        "strh w20, [x4]"
++        "frint32x v2.2d, v2.2d",
++        "fcvtzs w20, d2",
++        "sxth w21, w20",
++        "mov w22, #0x8000",
++        "mrs x23, nzcv",
++        "cmp w20, w21",
++        "csel w20, w20, w22, eq",
++        "strh w20, [x4]",
++        "msr nzcv, x23"
+       ]
+     },
+     "fistp word [rax]": {
+-      "ExpectedInstructionCount": 14,
++      "ExpectedInstructionCount": 20,
+       "Comment": [
+         "0xdf !11b /3"
+       ],
+@@ -9083,11 +9098,17 @@
+         "ldrb w20, [x28, #1051]",
+         "add x21, x28, x20, lsl #4",
+         "ldr d2, [x21, #1056]",
+-        "frinti d0, d2",
+-        "fcvtzs x21, d0",
++        "frint32x v2.2d, v2.2d",
++        "fcvtzs w21, d2",
++        "sxth w22, w21",
++        "mov w23, #0x8000",
++        "mrs x24, nzcv",
++        "cmp w21, w22",
++        "csel w21, w21, w23, eq",
+         "strh w21, [x4]",
+         "add w21, w20, #0x1 (1)",
+         "and w21, w21, #0x7",
++        "msr nzcv, x24",
+         "strb w21, [x28, #1051]",
+         "ldrb w21, [x28, #1202]",
+         "mov w22, #0x1",

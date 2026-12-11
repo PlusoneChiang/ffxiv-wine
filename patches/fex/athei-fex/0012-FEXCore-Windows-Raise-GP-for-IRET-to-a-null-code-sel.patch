@@ -1,0 +1,123 @@
+From 1418d0a70096376783b14c13757e46273c516725 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Fri, 23 Oct 2026 10:51:43 +0800
+Subject: [PATCH 12/62] FEXCore, Windows: Raise #GP for IRET to a null code
+ selector
+
+IRET loaded RIP, CS, RFLAGS and RSP from the stack whatever the new
+code segment selector was. On x86 a null selector raises #GP(0) before
+anything changes. Wine's ntdll exception test does "push $0" three
+times and an IRET, expects an access violation at the IRET and skips
+it. Under FEX the IRET jumped to address 0 with the stack popped, the
+handler then continued after the IRET with the wrong stack, and the
+test process crashed (a stack overflow on i386, a fault in a syscall on
+ARM64EC).
+
+Check the selector before the pops and raise #GP with RIP at the IRET.
+The Windows frontends map such a #GP to STATUS_PRIVILEGED_INSTRUCTION,
+which is right for the privileged instructions that raise it, but
+Windows reports a #GP from the segment checks as an access violation
+at an unknown address, so recognize IRET there and report that.
+---
+ .../Interface/Core/OpcodeDispatcher.cpp       | 27 ++++++++++++
+ Source/Windows/Common/Exception.h             | 42 +++++++++++++++++++
+ 2 files changed, 69 insertions(+)
+
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 05a575144..bded13938 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -138,6 +138,33 @@ void OpDispatchBuilder::IRETOp(OpcodeArgs) {
+ 
+   const auto GPRSize = GetGPROpSize();
+ 
++  {
++    // A null code segment selector raises #GP(0) before IRET changes any state. Check it before the pops below
++    // move RSP.
++    Ref OldSP = LoadGPRRegister(X86State::REG_RSP);
++    Ref NewCS = _LoadMemGPR(OpSize::i16Bit, Add(OpSize::i64Bit, OldSP, IR::OpSizeToSize(GPRSize)), OpSize::i16Bit);
++    Ref CSIndex = _And(OpSize::i32Bit, NewCS, Constant(0xfffc));
++
++    auto CondJump_ = CondJump(CSIndex, CondClass::NEQ);
++    auto FaultBlock = CreateNewCodeBlockAfter(GetCurrentBlock());
++    SetFalseJumpTarget(CondJump_, FaultBlock);
++    SetCurrentCodeBlock(FaultBlock);
++    StartNewBlock();
++
++    _StoreContextGPR(GPRSize, GetRelocatedPC(Op, -Op->InstSize), offsetof(FEXCore::Core::CPUState, rip));
++    Break(FEXCore::IR::BreakDefinition {
++      .ErrorRegister = 0,
++      .Signal = Core::FAULT_SIGSEGV,
++      .TrapNumber = X86State::X86_TRAPNO_GP,
++      .si_code = 0x80,
++    });
++
++    auto ValidBlock = CreateNewCodeBlockAfter(FaultBlock);
++    SetTrueJumpTarget(CondJump_, ValidBlock);
++    SetCurrentCodeBlock(ValidBlock);
++    StartNewBlock();
++  }
++
+   Ref SP = _RMWHandle(LoadGPRRegister(X86State::REG_RSP));
+ 
+   // RIP (64/32/16 bits)
+diff --git a/Source/Windows/Common/Exception.h b/Source/Windows/Common/Exception.h
+index 9e54a6952..e12f86a6d 100644
+--- a/Source/Windows/Common/Exception.h
++++ b/Source/Windows/Common/Exception.h
+@@ -31,6 +31,40 @@ static inline EXCEPTION_RECORD ReconstructExceptionRecordFromSynchronousFault(FE
+   return Record;
+ }
+ 
++// The opcode of the guest instruction at Rip, past its legacy and (64-bit only) REX prefixes, or nullptr when the
++// prefixes take up the 15 bytes an instruction can have.
++template<typename TReg>
++static inline const uint8_t* SkipPrefixes(TReg Rip) {
++  const auto* Code = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(Rip));
++  for (size_t i = 0; i < 15; i++, Code++) {
++    switch (*Code) {
++    case 0x26:
++    case 0x2e:
++    case 0x36:
++    case 0x3e:
++    case 0x64:
++    case 0x65:
++    case 0x66:
++    case 0x67:
++    case 0xf2:
++    case 0xf3: continue;
++    default:
++      if (sizeof(TReg) == 8 && (*Code & 0xf0) == 0x40) {
++        continue;
++      }
++      return Code;
++    }
++  }
++  return nullptr;
++}
++
++// Whether the guest instruction at Rip is IRET.
++template<typename TReg>
++static inline bool IsIRET(TReg Rip) {
++  const auto* Code = SkipPrefixes(Rip);
++  return Code && *Code == 0xcf;
++}
++
+ template<typename TReg>
+ static inline EXCEPTION_RECORD HandleGuestException(FEXCore::Core::CpuStateFrame::SynchronousFaultDataStruct& Fault,
+                                                     const EXCEPTION_RECORD& Src, TReg& Rip, TReg Rax, TReg Cx, BOOL& FirstChance) {
+@@ -90,6 +124,14 @@ static inline EXCEPTION_RECORD HandleGuestException(FEXCore::Core::CpuStateFrame
+           return Dst;
+         default: LogMan::Msg::EFmt("Unknown interrupt: 0x{:X}", Fault.err_code >> 3); break;
+         }
++      } else if (IsIRET<TReg>(Rip)) {
++        // As on Windows, a #GP that is not from a privileged instruction, here from the segment checks of IRET, is an
++        // access violation at an unknown address.
++        Dst.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
++        Dst.NumberParameters = 2;
++        Dst.ExceptionInformation[0] = 0;
++        Dst.ExceptionInformation[1] = static_cast<TReg>(~TReg {0});
++        return Dst;
+       } else {
+         Dst.ExceptionCode = EXCEPTION_PRIV_INSTRUCTION;
+         return Dst;

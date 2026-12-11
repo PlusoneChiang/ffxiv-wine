@@ -1,0 +1,129 @@
+From fa6915b1ee2a8e5c00436fd08cae95867d02c39a Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Mon, 26 Oct 2026 12:18:00 +0800
+Subject: [PATCH 21/62] Windows: Don't flush all code for a ReadFile into a
+ NULL buffer
+
+The ReadFile notifications passed the buffer to InvalidateAlignedInterval,
+which takes a NULL address to mean the whole address space, as
+FlushInstructionCache does. A zero-length read into a NULL buffer succeeds,
+so each one erased all compiled code. Skip NULL and empty reads, and skip
+reads that overlap no executable interval, which hold no compiled code.
+Freeing a range now removes its intervals before invalidating it, so code
+compiled from it in between can't outlive them.
+---
+ Source/Windows/ARM64EC/Module.cpp             |  6 ++++--
+ Source/Windows/Common/InvalidationTracker.cpp | 18 ++++++++++++++----
+ Source/Windows/Common/InvalidationTracker.h   |  3 +++
+ Source/Windows/WOW64/Module.cpp               |  7 ++++++-
+ 4 files changed, 27 insertions(+), 7 deletions(-)
+
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 9f8dd3068..b3e121707 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1377,7 +1377,8 @@ void BTCpu64NotifyMemoryDirty(void* Address, SIZE_T Size) {
+ 
+ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After, NTSTATUS Status) {
+   auto* ThreadState = GetCPUArea().ThreadState();
+-  if (!InvalidationTracker || !ThreadState) {
++  // A read into a NULL buffer or of no bytes writes no memory
++  if (!InvalidationTracker || !ThreadState || !Address || !Size) {
+     return;
+   }
+ 
+@@ -1420,7 +1421,8 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
+     return;
+   }
+ 
+-  if (After && Status == STATUS_SUCCESS) {
++  if (After && Status == STATUS_SUCCESS &&
++      InvalidationTracker->OverlapsExecutableInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size))) {
+     std::scoped_lock Lock(ThreadCreationMutex);
+     InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+   }
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 3c663c481..8bcf1df92 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -203,14 +203,15 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
+     SectionSize += Info.RegionSize;
+   }
+ 
+-  InvalidateIntervalInternal(SectionBase, SectionSize);
+-
++  // Removed before invalidating, so no code compiled from the range outlives it
+   if (Free) {
+     std::unique_lock Lock(IntervalsLock);
+     XIntervals.Remove({SectionBase, SectionBase + SectionSize});
+     RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
+   }
+ 
++  InvalidateIntervalInternal(SectionBase, SectionSize);
++
+   return {SectionBase, SectionSize};
+ }
+ 
+@@ -223,13 +224,22 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
+   const auto AlignedBase = Address & FEXCore::Utils::FEX_PAGE_MASK;
+   const auto AlignedSize = std::max(Size, (Address - AlignedBase + Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK);
+ 
+-  InvalidateIntervalInternal(AlignedBase, AlignedSize);
+-
++  // Removed before invalidating, so no code compiled from the range outlives it
+   if (Free) {
+     std::unique_lock Lock(IntervalsLock);
+     XIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+     RWXIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+   }
++
++  InvalidateIntervalInternal(AlignedBase, AlignedSize);
++}
++
++bool InvalidationTracker::OverlapsExecutableInterval(uint64_t Address, uint64_t Size) {
++  const auto AlignedBase = Address & FEXCore::Utils::FEX_PAGE_MASK;
++  const auto AlignedEnd = (Address + Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
++
++  std::shared_lock Lock(IntervalsLock);
++  return XIntervals.Intersect({AlignedBase, AlignedEnd});
+ }
+ 
+ void InvalidationTracker::ReprotectRWXIntervals(uint64_t Address, uint64_t Size) {
+diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
+index d6c1d75b0..4f3688f62 100644
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -34,6 +34,9 @@ public:
+   };
+   InvalidateContainingSectionResult InvalidateContainingSection(uint64_t Address, bool Free);
+   void InvalidateAlignedInterval(uint64_t Address, uint64_t Size, bool Free);
++  // Code is only compiled from executable intervals and is invalidated when its interval stops being executable, so a
++  // write to memory this returns false for can't affect any code.
++  bool OverlapsExecutableInterval(uint64_t Address, uint64_t Size);
+   void ReprotectRWXIntervals(uint64_t Address, uint64_t Size);
+   bool HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t FaultAddress);
+ 
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 007f121f5..42dd73912 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -1476,13 +1476,18 @@ void BTCpuNotifyUnmapViewOfSection(void* Address, BOOL After, ULONG Status) {
+ 
+ void BTCpuNotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After, NTSTATUS Status) {
+   auto* ThreadState = GetTLS().ThreadState();
+-  if (!InvalidationTracker || !ThreadState) {
++  // A read into a NULL buffer or of no bytes writes no memory
++  if (!InvalidationTracker || !ThreadState || !Address || !Size) {
+     return;
+   }
+ 
+   // See arm64ec `BTCpu64NotifyReadFile` for why this like this.
+   if (After && Status == STATUS_SUCCESS) {
++    // The check takes IntervalsLock, a FEX lock, see EnterSyscallCallback
+     ScopedSyscallCallback Callback;
++    if (!InvalidationTracker->OverlapsExecutableInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size))) {
++      return;
++    }
+     std::scoped_lock Lock(ThreadCreationMutex);
+     InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+   }

@@ -1,0 +1,92 @@
+From 308eaefdc1580ec5c3310daeb2f4e3934affebdf Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Fri, 13 Nov 2026 03:00:53 +0400
+Subject: [PATCH 40/62] Windows: Pass on the exceptions of a thread FEX never
+ set up
+
+Wine's wow64 calls BTCpuResetToConsistentState for every exception in
+the process, also on a thread that runs on its 64-bit context and never
+called BTCpuThreadInit, such as the break-in thread of a 64-bit
+debugger. That thread has no FEX thread state, and
+BTCpuResetToConsistentStateImpl read the thread's stats through the
+NULL pointer before its check further down. The access violation came
+back to the same place: a debugger that passed the break-in on saw
+hundreds of nested faults in xtajit.dll.
+
+Return before anything reads the thread state. Every handler below is
+for a thread FEX runs: its call-ret stack, its JIT guard page, its
+lookup cache, which is the only overcommitted memory, and the
+self-modifying code handling, which already skipped such a thread.
+The ARM64EC ResetToConsistentState already returns for a thread
+without FEX state.
+---
+ Source/Windows/WOW64/Module.cpp | 41 ++++++++++++++++++---------------
+ 1 file changed, 22 insertions(+), 19 deletions(-)
+
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 28a7d133e..31f65a920 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -1352,6 +1352,11 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+   auto* Context = Ptrs->ContextRecord;
+   auto* Exception = Ptrs->ExceptionRecord;
+   auto Thread = GetTLS().ThreadState();
++  // A thread that never ran BTCpuThreadInit, such as one Wine runs on its 64-bit context, has no state here, and its
++  // exceptions are not FEX's
++  if (!Thread) {
++    return false;
++  }
+   FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedSignalTime);
+ 
+   if (FEX::Windows::IsDataAccessViolation(*Exception)) {
+@@ -1379,25 +1384,23 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+       return true;
+     }
+ 
+-    if (Thread) {
+-      std::scoped_lock Lock(ThreadCreationMutex);
+-      FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
+-      if (InvalidationTracker->HandleRWXAccessViolation(Thread, Context->Pc, FaultAddress)) {
+-        if (CTX->IsAddressInCodeBuffer(Thread, Context->Pc) && !CTX->IsCurrentBlockSingleInst(Thread) &&
+-            CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
+-          Context::ReconstructThreadState(Context);
+-          LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", Context->Pc,
+-                            Thread->CurrentFrame->State.rip, FaultAddress);
+-
+-          // Adjust context to return to the dispatcher, reloading SRA from thread state
+-          const auto& Config = SignalDelegator->GetConfig();
+-          Context->Pc = Config.AbsoluteLoopTopAddressFillSRA;
+-          Context->X1 = 1; // Set ENTRY_FILL_SRA_SINGLE_INST_REG to force a single step
+-        } else {
+-          LogMan::Msg::DFmt("Handled self-modifying code: pc: {:X} fault: {:X}", Context->Pc, FaultAddress);
+-        }
+-        return true;
++    std::scoped_lock Lock(ThreadCreationMutex);
++    FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
++    if (InvalidationTracker->HandleRWXAccessViolation(Thread, Context->Pc, FaultAddress)) {
++      if (CTX->IsAddressInCodeBuffer(Thread, Context->Pc) && !CTX->IsCurrentBlockSingleInst(Thread) &&
++          CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
++        Context::ReconstructThreadState(Context);
++        LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", Context->Pc,
++                          Thread->CurrentFrame->State.rip, FaultAddress);
++
++        // Adjust context to return to the dispatcher, reloading SRA from thread state
++        const auto& Config = SignalDelegator->GetConfig();
++        Context->Pc = Config.AbsoluteLoopTopAddressFillSRA;
++        Context->X1 = 1; // Set ENTRY_FILL_SRA_SINGLE_INST_REG to force a single step
++      } else {
++        LogMan::Msg::DFmt("Handled self-modifying code: pc: {:X} fault: {:X}", Context->Pc, FaultAddress);
+       }
++      return true;
+     }
+   }
+ 
+@@ -1406,7 +1409,7 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+     NtTerminateProcess(NtCurrentProcess(), 0x42);
+   }
+ 
+-  if (!Thread || !IsAddressInJit(Context->Pc)) {
++  if (!IsAddressInJit(Context->Pc)) {
+     return false;
+   }
+ 

@@ -1,0 +1,250 @@
+From 439f5e4345caea173c2468925a4759be5ac222ca Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Fri, 4 Dec 2026 04:16:50 -0500
+Subject: [PATCH 54/62] FEXCore: Give every instruction that can access memory
+ a RIP entry
+
+A fault in the middle of a block that resumes at the faulting
+instruction, as inline SMC does, or that reports its RIP to the guest,
+takes the RIP from the block's RIP entries. The frontend emits a
+GuestOpcode, and with it a RIP entry, only for an instruction that
+CanHaveSideEffects says can access memory. It missed:
+
+- MOV with a memory offset (A0 to A3), whose address is a literal
+  operand;
+- memory operands with a relocated displacement (GPRIndirectRelocation,
+  RIPRelativeRelocation, SIBRelocation);
+- PUSHF, MASKMOVQ, MASKMOVDQU and VMASKMOVDQU, whose memory operand is
+  implicit.
+
+A fault in one of these resumed at the last instruction before it with
+an entry, with the registers as they were at the fault, so the
+instructions in between ran twice. A 32-bit DLL that keeps a counter in
+its writable code section and runs "mov count, %eax; inc %eax;
+mov %eax, count" counted twice per call under the default SMCChecks,
+and a push in the part that ran again left the stack 4 bytes off.
+FEX_SMCCHECKS=full emits a GuestOpcode for every instruction, which is
+why it did not happen there. A guest exception handler also got the
+RIP of an earlier instruction for an access violation in one of these.
+
+CanHaveSideEffects now takes FLAGS_MEM_OFFSET and the relocation
+operand types, and the four instructions are marked
+FLAGS_DEBUG_MEM_ACCESS. That is a RIP entry more in the tail of a
+block per such instruction and the same instruction count. The x87
+stack pass ends an instruction at every GuestOpcode, so register
+allocation around a newly flagged instruction can change, as in the
+InstructionCountCI x87 Crysis2Max-fmodel listings.
+---
+ .../Source/Interface/Core/OpcodeDispatcher.h  |  9 ++++--
+ .../Interface/Core/X86Tables/BaseTables.cpp   |  2 +-
+ .../Core/X86Tables/SecondaryTables.cpp        |  4 +--
+ .../Interface/Core/X86Tables/VEXTables.cpp    |  2 +-
+ .../FlagM/x87-Crysis2Max-fmodel.json          | 28 +++++++++----------
+ .../FlagM/x87_f64-Crysis2Max-fmodel.json      | 16 +++++------
+ 6 files changed, 33 insertions(+), 28 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index ec78431d5..a19b5b201 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -258,9 +258,13 @@ public:
+     return false;
+   }
+ 
++  // Whether the instruction gets a RIP entry, which a fault in the middle of a block, such as inline SMC, needs to resume
++  // at the faulting instruction. A fault at an instruction without one resumes at the last instruction before it that
++  // has one, and runs the instructions in between again.
+   static bool CanHaveSideEffects(const FEXCore::X86Tables::X86InstInfo* TableInfo, FEXCore::X86Tables::DecodedOp Op) {
+     if (TableInfo) {
+-      if (TableInfo->Flags & X86Tables::InstFlags::FLAGS_DEBUG_MEM_ACCESS) {
++      // A memory offset (MOV A0-A3) is a literal operand that is an address
++      if (TableInfo->Flags & (X86Tables::InstFlags::FLAGS_DEBUG_MEM_ACCESS | X86Tables::InstFlags::FLAGS_MEM_OFFSET)) {
+         // If it is marked as having memory access then always say it has a side-effect.
+         // Not always true but better to be safe.
+         return true;
+@@ -280,7 +284,8 @@ public:
+       }
+ 
+       // This isn't guaranteed that all of these types will access memory, but be safe.
+-      return Operand.IsGPRDirect() || Operand.IsGPRIndirect() || Operand.IsRIPRelative() || Operand.IsSIB();
++      return Operand.IsGPRDirect() || Operand.IsGPRIndirect() || Operand.IsGPRIndirectRelocation() || Operand.IsRIPRelative() ||
++             Operand.IsRIPRelativeRelocation() || Operand.IsSIB() || Operand.IsSIBRelocation();
+     };
+ 
+     CanHaveSideEffects |= HasPotentialMemoryAccess(Op->Dest);
+diff --git a/FEXCore/Source/Interface/Core/X86Tables/BaseTables.cpp b/FEXCore/Source/Interface/Core/X86Tables/BaseTables.cpp
+index 265b575d5..fac2fd5b3 100644
+--- a/FEXCore/Source/Interface/Core/X86Tables/BaseTables.cpp
++++ b/FEXCore/Source/Interface/Core/X86Tables/BaseTables.cpp
+@@ -327,7 +327,7 @@ const std::array<X86InstInfo, MAX_PRIMARY_TABLE_SIZE> BaseOps = []() consteval {
+ 
+     // These three are all X87 instructions
+     {0x9B, 1, X86InstInfo{"FWAIT",  TYPE_INST, FLAGS_NONE,                              0}},
+-    {0x9C, 1, X86InstInfo{"PUSHF",  TYPE_INST, GenFlagsSameSize(SIZE_64BITDEF),         0}},
++    {0x9C, 1, X86InstInfo{"PUSHF",  TYPE_INST, GenFlagsSameSize(SIZE_64BITDEF) | FLAGS_DEBUG_MEM_ACCESS, 0}},
+     {0x9D, 1, X86InstInfo{"POPF",   TYPE_INST, GenFlagsSameSize(SIZE_64BITDEF) | FLAGS_BLOCK_END,         0}},
+ 
+     {0x9E, 1, X86InstInfo{"SAHF",   TYPE_INST, FLAGS_NONE,                              0}},
+diff --git a/FEXCore/Source/Interface/Core/X86Tables/SecondaryTables.cpp b/FEXCore/Source/Interface/Core/X86Tables/SecondaryTables.cpp
+index 2ab53ba8f..30cfb4e36 100644
+--- a/FEXCore/Source/Interface/Core/X86Tables/SecondaryTables.cpp
++++ b/FEXCore/Source/Interface/Core/X86Tables/SecondaryTables.cpp
+@@ -286,7 +286,7 @@ constexpr std::array<X86InstInfo, MAX_SECOND_TABLE_SIZE> SecondBaseOps = []() co
+     {0xF4, 1, X86InstInfo{"PMULUDQ",  TYPE_INST, GenFlagsSameSize(SIZE_64BIT) | FLAGS_MODRM | FLAGS_XMM_FLAGS | FLAGS_SF_MMX,                                      0}},
+     {0xF5, 1, X86InstInfo{"PMADDWD",  TYPE_INST, GenFlagsSameSize(SIZE_64BIT) | FLAGS_MODRM | FLAGS_XMM_FLAGS | FLAGS_SF_MMX,                                      0}},
+     {0xF6, 1, X86InstInfo{"PSADBW",   TYPE_INST, GenFlagsSameSize(SIZE_64BIT) | FLAGS_MODRM | FLAGS_XMM_FLAGS | FLAGS_SF_MMX,                                      0}},
+-    {0xF7, 1, X86InstInfo{"MASKMOVQ", TYPE_INST, GenFlagsSameSize(SIZE_64BIT) | FLAGS_MODRM | FLAGS_SF_MOD_REG_ONLY | FLAGS_XMM_FLAGS | FLAGS_SF_MMX,                                      0}},
++    {0xF7, 1, X86InstInfo{"MASKMOVQ", TYPE_INST, GenFlagsSameSize(SIZE_64BIT) | FLAGS_MODRM | FLAGS_SF_MOD_REG_ONLY | FLAGS_XMM_FLAGS | FLAGS_SF_MMX | FLAGS_DEBUG_MEM_ACCESS,             0}},
+     {0xF8, 1, X86InstInfo{"PSUBB",    TYPE_INST, GenFlagsSameSize(SIZE_64BIT) | FLAGS_MODRM | FLAGS_XMM_FLAGS | FLAGS_SF_MMX,                                      0}},
+     {0xF9, 1, X86InstInfo{"PSUBW",    TYPE_INST, GenFlagsSameSize(SIZE_64BIT) | FLAGS_MODRM | FLAGS_XMM_FLAGS | FLAGS_SF_MMX,                                      0}},
+     {0xFA, 1, X86InstInfo{"PSUBD",    TYPE_INST, GenFlagsSameSize(SIZE_64BIT) | FLAGS_MODRM | FLAGS_XMM_FLAGS | FLAGS_SF_MMX,                                      0}},
+@@ -627,7 +627,7 @@ constexpr std::array<X86InstInfo, MAX_OPSIZE_MOD_TABLE_SIZE> OpSizeModOps = []()
+     {0xF4, 1, X86InstInfo{"PMULUDQ",    TYPE_INST, GenFlagsSameSize(SIZE_128BIT) | FLAGS_MODRM | FLAGS_XMM_FLAGS,                         0}},
+     {0xF5, 1, X86InstInfo{"PMADDWD",    TYPE_INST, GenFlagsSameSize(SIZE_128BIT) | FLAGS_MODRM | FLAGS_XMM_FLAGS,                         0}},
+     {0xF6, 1, X86InstInfo{"PSADBW",     TYPE_INST, GenFlagsSameSize(SIZE_128BIT) | FLAGS_MODRM | FLAGS_XMM_FLAGS,                         0}},
+-    {0xF7, 1, X86InstInfo{"MASKMOVDQU", TYPE_INST, GenFlagsSameSize(SIZE_128BIT) | FLAGS_MODRM | FLAGS_SF_MOD_REG_ONLY | FLAGS_XMM_FLAGS,                         0}},
++    {0xF7, 1, X86InstInfo{"MASKMOVDQU", TYPE_INST, GenFlagsSameSize(SIZE_128BIT) | FLAGS_MODRM | FLAGS_SF_MOD_REG_ONLY | FLAGS_XMM_FLAGS | FLAGS_DEBUG_MEM_ACCESS, 0}},
+     {0xF8, 1, X86InstInfo{"PSUBB",      TYPE_INST, GenFlagsSameSize(SIZE_128BIT) | FLAGS_MODRM | FLAGS_XMM_FLAGS,                         0}},
+     {0xF9, 1, X86InstInfo{"PSUBW",      TYPE_INST, GenFlagsSameSize(SIZE_128BIT) | FLAGS_MODRM | FLAGS_XMM_FLAGS,                         0}},
+     {0xFA, 1, X86InstInfo{"PSUBD",      TYPE_INST, GenFlagsSameSize(SIZE_128BIT) | FLAGS_MODRM | FLAGS_XMM_FLAGS,                         0}},
+diff --git a/FEXCore/Source/Interface/Core/X86Tables/VEXTables.cpp b/FEXCore/Source/Interface/Core/X86Tables/VEXTables.cpp
+index db8bb770b..2f1ef235e 100644
+--- a/FEXCore/Source/Interface/Core/X86Tables/VEXTables.cpp
++++ b/FEXCore/Source/Interface/Core/X86Tables/VEXTables.cpp
+@@ -1183,7 +1183,7 @@ auto BaseTableLambda = [](const auto RuntimeTable) consteval {
+     {OPD(1, 0b01, 0xF4), 1, X86InstInfo{"VPMULUDQ",    TYPE_INST, GenFlagsSameSize(SIZE_128BIT) | FLAGS_MODRM | FLAGS_VEX_1ST_SRC | FLAGS_XMM_FLAGS, 0}},
+     {OPD(1, 0b01, 0xF5), 1, X86InstInfo{"VPMADDWD",    TYPE_INST, GenFlagsSameSize(SIZE_128BIT) | FLAGS_MODRM | FLAGS_VEX_1ST_SRC | FLAGS_XMM_FLAGS, 0}},
+     {OPD(1, 0b01, 0xF6), 1, X86InstInfo{"VPSADBW",     TYPE_INST, GenFlagsSameSize(SIZE_128BIT) | FLAGS_MODRM | FLAGS_VEX_1ST_SRC | FLAGS_XMM_FLAGS, 0}},
+-    {OPD(1, 0b01, 0xF7), 1, X86InstInfo{"VMASKMOVDQU", TYPE_INST, GenFlagsSameSize(SIZE_128BIT) | FLAGS_MODRM | FLAGS_SF_MOD_REG_ONLY | FLAGS_XMM_FLAGS | FLAGS_VEX_L_0, 0}},
++    {OPD(1, 0b01, 0xF7), 1, X86InstInfo{"VMASKMOVDQU", TYPE_INST, GenFlagsSameSize(SIZE_128BIT) | FLAGS_MODRM | FLAGS_SF_MOD_REG_ONLY | FLAGS_XMM_FLAGS | FLAGS_VEX_L_0 | FLAGS_DEBUG_MEM_ACCESS, 0}},
+ 
+     {OPD(1, 0b01, 0xF8), 1, X86InstInfo{"VPSUBB", TYPE_INST, GenFlagsSameSize(SIZE_128BIT) | FLAGS_MODRM | FLAGS_VEX_1ST_SRC | FLAGS_XMM_FLAGS, 0}},
+     {OPD(1, 0b01, 0xF9), 1, X86InstInfo{"VPSUBW", TYPE_INST, GenFlagsSameSize(SIZE_128BIT) | FLAGS_MODRM | FLAGS_VEX_1ST_SRC | FLAGS_XMM_FLAGS, 0}},
+diff --git a/unittests/InstructionCountCI/FlagM/x87-Crysis2Max-fmodel.json b/unittests/InstructionCountCI/FlagM/x87-Crysis2Max-fmodel.json
+index a5e57b8eb..605c785a2 100644
+--- a/unittests/InstructionCountCI/FlagM/x87-Crysis2Max-fmodel.json
++++ b/unittests/InstructionCountCI/FlagM/x87-Crysis2Max-fmodel.json
+@@ -2090,21 +2090,21 @@
+         "ldr x3, [x28, #1856]",
+         "blr x0",
+         "ldr x30, [sp], #16",
+-        "mov v3.16b, v0.16b",
++        "mov v2.16b, v0.16b",
+         "mov w20, #0xe358",
+         "movk w20, #0x100d, lsl #16",
+         "ldr w4, [x20]",
+-        "ldr s2, [x7, #60]",
++        "ldr s3, [x7, #60]",
+         "str x30, [sp, #-16]!",
+-        "fmov s0, s2",
++        "fmov s0, s3",
+         "ldr x0, [x28, #1448]",
+         "ldr x3, [x28, #1456]",
+         "blr x0",
+         "ldr x30, [sp], #16",
+-        "mov v2.16b, v0.16b",
++        "mov v3.16b, v0.16b",
+         "str x30, [sp, #-16]!",
+-        "mov v0.16b, v3.16b",
+-        "mov v1.16b, v2.16b",
++        "mov v0.16b, v2.16b",
++        "mov v1.16b, v3.16b",
+         "ldr x0, [x28, #1864]",
+         "ldr x3, [x28, #1872]",
+         "blr x0",
+@@ -3389,18 +3389,18 @@
+         "ldr x3, [x28, #1872]",
+         "blr x0",
+         "ldr x30, [sp], #16",
+-        "mov v3.16b, v0.16b",
++        "mov v2.16b, v0.16b",
+         "mov w20, #0xe35c",
+         "movk w20, #0x100d, lsl #16",
+         "ldr w4, [x20]",
+         "str x30, [sp, #-16]!",
+-        "mov v0.16b, v3.16b",
++        "mov v0.16b, v2.16b",
+         "ldr x0, [x28, #1480]",
+         "ldr x3, [x28, #1488]",
+         "blr x0",
+         "ldr x30, [sp], #16",
+-        "fmov s2, s0",
+-        "stur s2, [x9, #-160]",
++        "fmov s3, s0",
++        "stur s3, [x9, #-160]",
+         "ldur s2, [x9, #-228]",
+         "str x30, [sp, #-16]!",
+         "fmov s0, s2",
+@@ -4672,18 +4672,18 @@
+         "ldr x3, [x28, #1872]",
+         "blr x0",
+         "ldr x30, [sp], #16",
+-        "mov v3.16b, v0.16b",
++        "mov v2.16b, v0.16b",
+         "mov w20, #0xe360",
+         "movk w20, #0x100d, lsl #16",
+         "ldr w4, [x20]",
+         "str x30, [sp, #-16]!",
+-        "mov v0.16b, v3.16b",
++        "mov v0.16b, v2.16b",
+         "ldr x0, [x28, #1480]",
+         "ldr x3, [x28, #1488]",
+         "blr x0",
+         "ldr x30, [sp], #16",
+-        "fmov s2, s0",
+-        "stur s2, [x9, #-16]",
++        "fmov s3, s0",
++        "stur s3, [x9, #-16]",
+         "ldr s2, [x4]",
+         "str s2, [x9, #16]",
+         "ldr s2, [x4, #4]",
+diff --git a/unittests/InstructionCountCI/FlagM/x87_f64-Crysis2Max-fmodel.json b/unittests/InstructionCountCI/FlagM/x87_f64-Crysis2Max-fmodel.json
+index 714f25b7e..fa21b3fb9 100644
+--- a/unittests/InstructionCountCI/FlagM/x87_f64-Crysis2Max-fmodel.json
++++ b/unittests/InstructionCountCI/FlagM/x87_f64-Crysis2Max-fmodel.json
+@@ -1107,13 +1107,13 @@
+         "fcvt d2, s2",
+         "ldr s3, [x4, #64]",
+         "fcvt d3, s3",
+-        "fsub d3, d2, d3",
++        "fsub d2, d2, d3",
+         "mov w20, #0xe358",
+         "movk w20, #0x100d, lsl #16",
+         "ldr w4, [x20]",
+-        "ldr s2, [x7, #60]",
+-        "fcvt d2, s2",
+-        "fmul d2, d3, d2",
++        "ldr s3, [x7, #60]",
++        "fcvt d3, s3",
++        "fmul d2, d2, d3",
+         "fcvtn v0.2s, v2.2d",
+         "stur s0, [x9, #-64]",
+         "ldur s2, [x9, #-68]",
+@@ -1385,11 +1385,11 @@
+         "fsub d2, d2, d3",
+         "ldr s3, [x4, #28]",
+         "fcvt d3, s3",
+-        "fmul d3, d2, d3",
++        "fmul d2, d2, d3",
+         "mov w20, #0xe35c",
+         "movk w20, #0x100d, lsl #16",
+         "ldr w4, [x20]",
+-        "fcvtn v0.2s, v3.2d",
++        "fcvtn v0.2s, v2.2d",
+         "stur s0, [x9, #-160]",
+         "ldur s2, [x9, #-228]",
+         "fcvt d2, s2",
+@@ -1660,11 +1660,11 @@
+         "fsub d2, d2, d3",
+         "ldr s3, [x4, #12]",
+         "fcvt d3, s3",
+-        "fmul d3, d2, d3",
++        "fmul d2, d2, d3",
+         "mov w20, #0xe360",
+         "movk w20, #0x100d, lsl #16",
+         "ldr w4, [x20]",
+-        "fcvtn v0.2s, v3.2d",
++        "fcvtn v0.2s, v2.2d",
+         "stur s0, [x9, #-16]",
+         "ldr s2, [x4]",
+         "str s2, [x9, #16]",

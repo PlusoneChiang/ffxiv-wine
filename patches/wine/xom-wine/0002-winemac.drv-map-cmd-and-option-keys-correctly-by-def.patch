@@ -1,0 +1,30 @@
+From 4f1ff99cfe77ab3c922e200d5a17513e31f777e9 Mon Sep 17 00:00:00 2001
+From: Marc-Aurel Zent <mzent@codeweavers.com>
+Date: Wed, 3 Jul 2024 20:20:37 +0200
+Subject: [PATCH 02/28] winemac.drv: map cmd and option keys correctly by
+ default
+
+(cherry picked from commit 10e6125322d277d6eccad906aed76999497c8834)
+---
+ dlls/winemac.drv/macdrv_main.c | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/winemac.drv/macdrv_main.c b/dlls/winemac.drv/macdrv_main.c
+index cc3d3b3fc8d..9518358f3ae 100644
+--- a/dlls/winemac.drv/macdrv_main.c
++++ b/dlls/winemac.drv/macdrv_main.c
+@@ -41,10 +41,10 @@ int topmost_float_inactive = TOPMOST_FLOAT_INACTIVE_NONFULLSCREEN;
+ bool capture_displays_for_fullscreen = false;
+ bool allow_vsync = true;
+ bool allow_set_gamma = true;
+-bool left_option_is_alt = false;
+-bool right_option_is_alt = false;
+-bool left_command_is_ctrl = false;
+-bool right_command_is_ctrl = false;
++bool left_option_is_alt = true;
++bool right_option_is_alt = true;
++bool left_command_is_ctrl = true;
++bool right_command_is_ctrl = true;
+ bool allow_software_rendering = false;
+ bool allow_immovable_windows = true;
+ bool use_confinement_cursor_clipping = true;

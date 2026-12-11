@@ -1,0 +1,798 @@
+From 594190ee2e8cdbd7d8bc85be97bc5d1fddf4f9e9 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Thu, 22 Oct 2026 13:12:14 +0800
+Subject: [PATCH 07/62] FEXCore: Write DF back to the context at every
+ instruction boundary
+
+STD and CLD only update DF in the register cache, and the partial flush
+before every instruction writes back the SRA registers only, so DF
+reached the context at the end of the block. POPF also sets DF, but it
+ends its block. A store into the page of the block that is running is
+inline SMC: the fault handler rebuilds the guest state from the SRA host
+registers and the context (ReconstructThreadState in the WOW64 and
+ARM64EC frontends, SpillSRA in the Linux SMC tracking) and steps the
+faulting instruction again in a block of its own. A DF that the block
+had changed before the store was lost there.
+
+The PEtite packer runs into this when it unpacks a DLL. It looks up each
+import by name and then erases the name with STD and REP STOSB, and the
+names are in the same page as the loop. With DF lost the erase ran
+forwards from the terminator, wiped the start of the next name, and the
+next GetProcAddress got an empty name, so LoadLibrary of the DLL failed
+with "Unable to load function:  (KERNEL32.dll)".
+
+The partial flush now writes DF back too when an instruction changed it.
+It stays cached, as reloading it is a memory load, so blocks that only
+read DF are unchanged, and a block that writes DF gets one byte store
+after that instruction instead of at the end of the block. MMX
+registers and the upper halves of the YMM registers are cached the same
+way and have the same problem; this change does not touch them. The
+comments on the partial flush now say that it is needed for DF.
+
+In the InstructionCountCI listings of the CLD and STD string operation
+cases in FEXOpt/MultiInst.json, the DF store moves up to the constant.
+Where the string operation does not use the constant, its register is
+free after the store and the allocator hands it to the next value, so
+some registers in those listings change. The instruction counts stay
+the same.
+
+The new InlineSMC_DF tests erase a string like PEtite does and check DF
+after a store into the running block's page, in 64-bit and 32-bit mode.
+---
+ FEXCore/Source/Interface/Core/Core.cpp        |  18 +-
+ .../Source/Interface/Core/OpcodeDispatcher.h  |  20 +-
+ unittests/32Bit_ASM/FEX_bugs/InlineSMC_DF.asm |  66 +++++++
+ unittests/ASM/FEX_bugs/InlineSMC_DF.asm       |  61 ++++++
+ .../InstructionCountCI/FEXOpt/MultiInst.json  | 184 +++++++++---------
+ 5 files changed, 244 insertions(+), 105 deletions(-)
+ create mode 100644 unittests/32Bit_ASM/FEX_bugs/InlineSMC_DF.asm
+ create mode 100644 unittests/ASM/FEX_bugs/InlineSMC_DF.asm
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 34fb1cf59..15246c9e8 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -629,16 +629,16 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+ 
+         // Do a partial register cache flush before every instruction. This
+         // prevents cross-instruction static register caching, while allowing
+-        // context load/stores to be optimized within a block. Theoretically,
+-        // this flush is not required for correctness, all mandatory flushes are
+-        // included in instruction-specific handlers. Instead, this is a blunt
+-        // heuristic to make the register cache less aggressive, as the current
+-        // RA generates bad code in common cases with tied registers otherwise.
++        // context load/stores to be optimized within a block. For the SRA
++        // registers this is a blunt heuristic to make the register cache less
++        // aggressive, as the current RA generates bad code in common cases with
++        // tied registers otherwise.
+         //
+-        // However, it makes our exception handling behaviour more predictable.
+-        // It is potentially correctness bearing in that sense, but that is a
+-        // side effect here and (if that behaviour is required) we should handle
+-        // that more explicitly later.
++        // It is required for correctness for DF, though. A fault in the middle
++        // of a block that resumes at the faulting instruction, such as inline
++        // SMC, rebuilds the state with ReconstructThreadState (or SpillSRA on
++        // Linux) from the SRA registers and the context, and DF is only in the
++        // context once this flush has written it back.
+         Thread->OpDispatcher->FlushRegisterCache(true);
+ 
+         if (ExtendedDebugInfo || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)) {
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index e11063018..fea14d61c 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -1294,16 +1294,28 @@ public:
+     // instructions like "add rax, 1". This hack will go away with clauses.
+     uint64_t Bits = RegCache.Written;
+ 
+-    // We have an SRA only mode that exists as a hack to make register caching
+-    // less aggressive. We should get rid of this once RA can take it.
++    // We have an SRA only mode, run before every instruction, that exists as a
++    // hack to make register caching less aggressive. We should get rid of
++    // that part once RA can take it. The DF write back it also does is needed
++    // for correctness and has to stay at every instruction boundary.
+     uint64_t Mask = ~0ULL;
+ 
++    // Written back, but still valid in the cache afterwards.
++    uint64_t KeepCachedMask = 0;
++
+     if (SRAOnly) {
+       const uint64_t GPRMask = ((1ull << (AFIndex - GPR0Index + 1)) - 1) << GPR0Index;
+       const uint64_t FPRMask = ((1ull << (FPR15Index - FPR0Index + 1)) - 1) << FPR0Index;
+ 
+       Mask &= (GPRMask | FPRMask);
+-      Bits &= Mask;
++
++      // A fault handler that resumes at the faulting instruction, as for
++      // inline SMC, rebuilds the state from the SRA registers and the
++      // context, so DF has to be in the context at every instruction
++      // boundary too. It is only written back after an instruction changed
++      // it, and stays cached since reloading it is a memory load.
++      KeepCachedMask = 1ull << DFIndex;
++      Bits &= (Mask | KeepCachedMask);
+     }
+ 
+     if (MMXOnly) {
+@@ -1362,7 +1374,7 @@ public:
+       Bits &= ~(1ull << Index);
+     }
+ 
+-    RegCache.Written &= ~Mask;
++    RegCache.Written &= ~(Mask | KeepCachedMask);
+     RegCache.Cached &= ~Mask;
+     RegCache.Partial &= ~Mask;
+   }
+diff --git a/unittests/32Bit_ASM/FEX_bugs/InlineSMC_DF.asm b/unittests/32Bit_ASM/FEX_bugs/InlineSMC_DF.asm
+new file mode 100644
+index 000000000..0b25456ed
+--- /dev/null
++++ b/unittests/32Bit_ASM/FEX_bugs/InlineSMC_DF.asm
+@@ -0,0 +1,66 @@
++%ifdef CONFIG
++{
++  "Match": "All",
++  "RegData": {
++    "RAX": "0x400",
++    "RBX": "0",
++    "RDX": "0x00424242",
++    "RSI": "0"
++  },
++  "Mode": "32BIT"
++}
++%endif
++
++; FEX had a bug where DF was only written back to the context at the end of
++; a block. A store into the page of the running block is inline SMC: the
++; fault handler rebuilds the state from the context and steps the store
++; again on its own, so a DF that the block changed before the store was
++; lost. The data below sits in the same page as the code.
++mov esp, 0xe000_1000
++
++; Erase a NUL terminated string backwards, the way the PEtite packer erases
++; import names after looking them up. With DF lost, rep stosb runs forwards
++; from the terminator and wipes the start of the next string instead.
++call base_addr
++base_addr:
++pop ebp
++
++lea edi, [ebp + name1 - base_addr]
++or ecx, -1
++xor eax, eax
++repne scasb
++std
++not ecx
++dec edi
++rep stosb
++cld
++
++mov ebx, dword [ebp + name1 - base_addr]
++mov edx, dword [ebp + name2 - base_addr]
++
++; DF set in the block right before a store into the block's own page.
++std
++mov byte [ebp + scratch - base_addr], 0
++pushfd
++pop eax
++cld
++and eax, 0x400
++
++; DF cleared in a block that is entered with DF set.
++std
++call clear_df
++pushfd
++pop esi
++and esi, 0x400
++
++hlt
++
++clear_df:
++cld
++mov byte [ebp + scratch - base_addr], 1
++ret
++
++align 4
++name1: db "AAA", 0
++name2: db "BBB", 0
++scratch: dd 0
+diff --git a/unittests/ASM/FEX_bugs/InlineSMC_DF.asm b/unittests/ASM/FEX_bugs/InlineSMC_DF.asm
+new file mode 100644
+index 000000000..ccd836a50
+--- /dev/null
++++ b/unittests/ASM/FEX_bugs/InlineSMC_DF.asm
+@@ -0,0 +1,61 @@
++%ifdef CONFIG
++{
++  "Match": "All",
++  "RegData": {
++    "RAX": "0x400",
++    "RBX": "0",
++    "RDX": "0x0042424242424242",
++    "RSI": "0"
++  }
++}
++%endif
++
++; FEX had a bug where DF was only written back to the context at the end of
++; a block. A store into the page of the running block is inline SMC: the
++; fault handler rebuilds the state from the context and steps the store
++; again on its own, so a DF that the block changed before the store was
++; lost. The data below sits in the same page as the code.
++mov rsp, 0xe000_1000
++
++; Erase a NUL terminated string backwards, the way the PEtite packer erases
++; import names after looking them up. With DF lost, rep stosb runs forwards
++; from the terminator and wipes the start of the next string instead.
++lea rdi, [rel name1]
++or rcx, -1
++xor eax, eax
++repne scasb
++std
++not rcx
++dec rdi
++rep stosb
++cld
++
++mov rbx, qword [rel name1]
++mov rdx, qword [rel name2]
++
++; DF set in the block right before a store into the block's own page.
++std
++mov byte [rel scratch], 0
++pushfq
++pop rax
++cld
++and rax, 0x400
++
++; DF cleared in a block that is entered with DF set.
++std
++call clear_df
++pushfq
++pop rsi
++and rsi, 0x400
++
++hlt
++
++clear_df:
++cld
++mov byte [rel scratch], 1
++ret
++
++align 8
++name1: db "AAAAAAA", 0
++name2: db "BBBBBBB", 0
++scratch: dq 0
+diff --git a/unittests/InstructionCountCI/FEXOpt/MultiInst.json b/unittests/InstructionCountCI/FEXOpt/MultiInst.json
+index 0816793c4..7aae5b974 100644
+--- a/unittests/InstructionCountCI/FEXOpt/MultiInst.json
++++ b/unittests/InstructionCountCI/FEXOpt/MultiInst.json
+@@ -191,11 +191,11 @@
+       ],
+       "ExpectedArm64ASM": [
+         "mov w20, #0x1",
++        "strb w20, [x28, #1018]",
+         "ldrb w21, [x10]",
+         "strb w21, [x11]",
+         "add x10, x10, x20",
+-        "add x11, x11, x20",
+-        "strb w20, [x28, #1018]"
++        "add x11, x11, x20"
+       ]
+     },
+     "positive movsw": {
+@@ -211,11 +211,11 @@
+       ],
+       "ExpectedArm64ASM": [
+         "mov w20, #0x1",
++        "strb w20, [x28, #1018]",
+         "ldrh w21, [x10]",
+         "strh w21, [x11]",
+         "add x10, x10, x20, lsl #1",
+-        "add x11, x11, x20, lsl #1",
+-        "strb w20, [x28, #1018]"
++        "add x11, x11, x20, lsl #1"
+       ]
+     },
+     "positive movsd": {
+@@ -231,11 +231,11 @@
+       ],
+       "ExpectedArm64ASM": [
+         "mov w20, #0x1",
++        "strb w20, [x28, #1018]",
+         "ldr w21, [x10]",
+         "str w21, [x11]",
+         "add x10, x10, x20, lsl #2",
+-        "add x11, x11, x20, lsl #2",
+-        "strb w20, [x28, #1018]"
++        "add x11, x11, x20, lsl #2"
+       ]
+     },
+     "positive movsq": {
+@@ -251,11 +251,11 @@
+       ],
+       "ExpectedArm64ASM": [
+         "mov w20, #0x1",
++        "strb w20, [x28, #1018]",
+         "ldr x21, [x10]",
+         "str x21, [x11]",
+         "add x10, x10, x20, lsl #3",
+-        "add x11, x11, x20, lsl #3",
+-        "strb w20, [x28, #1018]"
++        "add x11, x11, x20, lsl #3"
+       ]
+     },
+     "negative movsb": {
+@@ -271,11 +271,11 @@
+       ],
+       "ExpectedArm64ASM": [
+         "mov x20, #0xffffffffffffffff",
++        "strb w20, [x28, #1018]",
+         "ldrb w21, [x10]",
+         "strb w21, [x11]",
+         "add x10, x10, x20",
+-        "add x11, x11, x20",
+-        "strb w20, [x28, #1018]"
++        "add x11, x11, x20"
+       ]
+     },
+     "negative movsw": {
+@@ -291,11 +291,11 @@
+       ],
+       "ExpectedArm64ASM": [
+         "mov x20, #0xffffffffffffffff",
++        "strb w20, [x28, #1018]",
+         "ldrh w21, [x10]",
+         "strh w21, [x11]",
+         "add x10, x10, x20, lsl #1",
+-        "add x11, x11, x20, lsl #1",
+-        "strb w20, [x28, #1018]"
++        "add x11, x11, x20, lsl #1"
+       ]
+     },
+     "negative movsd": {
+@@ -311,11 +311,11 @@
+       ],
+       "ExpectedArm64ASM": [
+         "mov x20, #0xffffffffffffffff",
++        "strb w20, [x28, #1018]",
+         "ldr w21, [x10]",
+         "str w21, [x11]",
+         "add x10, x10, x20, lsl #2",
+-        "add x11, x11, x20, lsl #2",
+-        "strb w20, [x28, #1018]"
++        "add x11, x11, x20, lsl #2"
+       ]
+     },
+     "negative movsq": {
+@@ -331,11 +331,11 @@
+       ],
+       "ExpectedArm64ASM": [
+         "mov x20, #0xffffffffffffffff",
++        "strb w20, [x28, #1018]",
+         "ldr x21, [x10]",
+         "str x21, [x11]",
+         "add x10, x10, x20, lsl #3",
+-        "add x11, x11, x20, lsl #3",
+-        "strb w20, [x28, #1018]"
++        "add x11, x11, x20, lsl #3"
+       ]
+     },
+     "positive rep movsb": {
+@@ -351,6 +351,7 @@
+       ],
+       "ExpectedArm64ASM": [
+         "mov w20, #0x1",
++        "strb w20, [x28, #1018]",
+         "mov x0, x7",
+         "mov x1, x11",
+         "mov x2, x10",
+@@ -398,12 +399,11 @@
+         "mov x0, x11",
+         "mov x1, x10",
+         "mov x2, x7",
+-        "add x22, x0, x2",
+-        "add x21, x1, x2",
++        "add x21, x0, x2",
++        "add x20, x1, x2",
+         "mov w7, #0x0",
+-        "strb w20, [x28, #1018]",
+-        "mov x11, x22",
+-        "mov x10, x21"
++        "mov x11, x21",
++        "mov x10, x20"
+       ]
+     },
+     "positive rep movsw": {
+@@ -419,6 +419,7 @@
+       ],
+       "ExpectedArm64ASM": [
+         "mov w20, #0x1",
++        "strb w20, [x28, #1018]",
+         "mov x0, x7",
+         "mov x1, x11",
+         "mov x2, x10",
+@@ -467,12 +468,11 @@
+         "mov x0, x11",
+         "mov x1, x10",
+         "mov x2, x7",
+-        "add x22, x0, x2, lsl #1",
+-        "add x21, x1, x2, lsl #1",
++        "add x21, x0, x2, lsl #1",
++        "add x20, x1, x2, lsl #1",
+         "mov w7, #0x0",
+-        "strb w20, [x28, #1018]",
+-        "mov x11, x22",
+-        "mov x10, x21"
++        "mov x11, x21",
++        "mov x10, x20"
+       ]
+     },
+     "positive rep movsd": {
+@@ -488,6 +488,7 @@
+       ],
+       "ExpectedArm64ASM": [
+         "mov w20, #0x1",
++        "strb w20, [x28, #1018]",
+         "mov x0, x7",
+         "mov x1, x11",
+         "mov x2, x10",
+@@ -536,12 +537,11 @@
+         "mov x0, x11",
+         "mov x1, x10",
+         "mov x2, x7",
+-        "add x22, x0, x2, lsl #2",
+-        "add x21, x1, x2, lsl #2",
++        "add x21, x0, x2, lsl #2",
++        "add x20, x1, x2, lsl #2",
+         "mov w7, #0x0",
+-        "strb w20, [x28, #1018]",
+-        "mov x11, x22",
+-        "mov x10, x21"
++        "mov x11, x21",
++        "mov x10, x20"
+       ]
+     },
+     "positive rep movsq": {
+@@ -557,6 +557,7 @@
+       ],
+       "ExpectedArm64ASM": [
+         "mov w20, #0x1",
++        "strb w20, [x28, #1018]",
+         "mov x0, x7",
+         "mov x1, x11",
+         "mov x2, x10",
+@@ -605,12 +606,11 @@
+         "mov x0, x11",
+         "mov x1, x10",
+         "mov x2, x7",
+-        "add x22, x0, x2, lsl #3",
+-        "add x21, x1, x2, lsl #3",
++        "add x21, x0, x2, lsl #3",
++        "add x20, x1, x2, lsl #3",
+         "mov w7, #0x0",
+-        "strb w20, [x28, #1018]",
+-        "mov x11, x22",
+-        "mov x10, x21"
++        "mov x11, x21",
++        "mov x10, x20"
+       ]
+     },
+     "negative rep movsb": {
+@@ -626,6 +626,7 @@
+       ],
+       "ExpectedArm64ASM": [
+         "mov x20, #0xffffffffffffffff",
++        "strb w20, [x28, #1018]",
+         "mov x0, x7",
+         "mov x1, x11",
+         "mov x2, x10",
+@@ -681,12 +682,11 @@
+         "mov x0, x11",
+         "mov x1, x10",
+         "mov x2, x7",
+-        "sub x22, x0, x2",
+-        "sub x21, x1, x2",
++        "sub x21, x0, x2",
++        "sub x20, x1, x2",
+         "mov w7, #0x0",
+-        "strb w20, [x28, #1018]",
+-        "mov x11, x22",
+-        "mov x10, x21"
++        "mov x11, x21",
++        "mov x10, x20"
+       ]
+     },
+     "negative rep movsw": {
+@@ -702,6 +702,7 @@
+       ],
+       "ExpectedArm64ASM": [
+         "mov x20, #0xffffffffffffffff",
++        "strb w20, [x28, #1018]",
+         "mov x0, x7",
+         "mov x1, x11",
+         "mov x2, x10",
+@@ -758,12 +759,11 @@
+         "mov x0, x11",
+         "mov x1, x10",
+         "mov x2, x7",
+-        "sub x22, x0, x2, lsl #1",
+-        "sub x21, x1, x2, lsl #1",
++        "sub x21, x0, x2, lsl #1",
++        "sub x20, x1, x2, lsl #1",
+         "mov w7, #0x0",
+-        "strb w20, [x28, #1018]",
+-        "mov x11, x22",
+-        "mov x10, x21"
++        "mov x11, x21",
++        "mov x10, x20"
+       ]
+     },
+     "negative rep movsd": {
+@@ -779,6 +779,7 @@
+       ],
+       "ExpectedArm64ASM": [
+         "mov x20, #0xffffffffffffffff",
++        "strb w20, [x28, #1018]",
+         "mov x0, x7",
+         "mov x1, x11",
+         "mov x2, x10",
+@@ -835,12 +836,11 @@
+         "mov x0, x11",
+         "mov x1, x10",
+         "mov x2, x7",
+-        "sub x22, x0, x2, lsl #2",
+-        "sub x21, x1, x2, lsl #2",
++        "sub x21, x0, x2, lsl #2",
++        "sub x20, x1, x2, lsl #2",
+         "mov w7, #0x0",
+-        "strb w20, [x28, #1018]",
+-        "mov x11, x22",
+-        "mov x10, x21"
++        "mov x11, x21",
++        "mov x10, x20"
+       ]
+     },
+     "negative rep movsq": {
+@@ -856,6 +856,7 @@
+       ],
+       "ExpectedArm64ASM": [
+         "mov x20, #0xffffffffffffffff",
++        "strb w20, [x28, #1018]",
+         "mov x0, x7",
+         "mov x1, x11",
+         "mov x2, x10",
+@@ -912,12 +913,11 @@
+         "mov x0, x11",
+         "mov x1, x10",
+         "mov x2, x7",
+-        "sub x22, x0, x2, lsl #3",
+-        "sub x21, x1, x2, lsl #3",
++        "sub x21, x0, x2, lsl #3",
++        "sub x20, x1, x2, lsl #3",
+         "mov w7, #0x0",
+-        "strb w20, [x28, #1018]",
+-        "mov x11, x22",
+-        "mov x10, x21"
++        "mov x11, x21",
++        "mov x10, x20"
+       ]
+     },
+     "positive rep stosb": {
+@@ -933,18 +933,18 @@
+       ],
+       "ExpectedArm64ASM": [
+         "mov w20, #0x1",
+-        "uxtb w21, w4",
++        "strb w20, [x28, #1018]",
++        "uxtb w20, w4",
+         "mov x0, x7",
+         "mov x1, x11",
+         "cbz x0, #+0x1c",
+         "mrs x2, nzcv",
+-        "setp [x1]!, x0!, x21",
+-        "setm [x1]!, x0!, x21",
+-        "sete [x1]!, x0!, x21",
++        "setp [x1]!, x0!, x20",
++        "setm [x1]!, x0!, x20",
++        "sete [x1]!, x0!, x20",
+         "msr nzcv, x2",
+         "add x11, x11, x7",
+-        "mov w7, #0x0",
+-        "strb w20, [x28, #1018]"
++        "mov w7, #0x0"
+       ]
+     },
+     "positive rep stosw": {
+@@ -960,13 +960,14 @@
+       ],
+       "ExpectedArm64ASM": [
+         "mov w20, #0x1",
+-        "uxth w21, w4",
++        "strb w20, [x28, #1018]",
++        "uxth w20, w4",
+         "mov x0, x7",
+         "mov x1, x11",
+         "cbz x0, #+0x58",
+         "sub x0, x0, #0x10 (16)",
+         "tbnz x0, #63, #+0x3c",
+-        "dup v1.8h, w21",
++        "dup v1.8h, w20",
+         "sub x0, x0, #0x10 (16)",
+         "tbnz x0, #63, #+0x14",
+         "stp q1, q1, [x1], #32",
+@@ -982,12 +983,11 @@
+         "tbz x0, #63, #-0x8",
+         "add x0, x0, #0x10 (16)",
+         "cbz x0, #+0x10",
+-        "strh w21, [x1], #2",
++        "strh w20, [x1], #2",
+         "sub x0, x0, #0x1 (1)",
+         "cbnz x0, #-0x8",
+         "add x11, x11, x7, lsl #1",
+-        "mov w7, #0x0",
+-        "strb w20, [x28, #1018]"
++        "mov w7, #0x0"
+       ]
+     },
+     "positive rep stosd": {
+@@ -1003,13 +1003,14 @@
+       ],
+       "ExpectedArm64ASM": [
+         "mov w20, #0x1",
+-        "mov w21, w4",
++        "strb w20, [x28, #1018]",
++        "mov w20, w4",
+         "mov x0, x7",
+         "mov x1, x11",
+         "cbz x0, #+0x58",
+         "sub x0, x0, #0x8 (8)",
+         "tbnz x0, #63, #+0x3c",
+-        "dup v1.4s, w21",
++        "dup v1.4s, w20",
+         "sub x0, x0, #0x8 (8)",
+         "tbnz x0, #63, #+0x14",
+         "stp q1, q1, [x1], #32",
+@@ -1025,12 +1026,11 @@
+         "tbz x0, #63, #-0x8",
+         "add x0, x0, #0x8 (8)",
+         "cbz x0, #+0x10",
+-        "str w21, [x1], #4",
++        "str w20, [x1], #4",
+         "sub x0, x0, #0x1 (1)",
+         "cbnz x0, #-0x8",
+         "add x11, x11, x7, lsl #2",
+-        "mov w7, #0x0",
+-        "strb w20, [x28, #1018]"
++        "mov w7, #0x0"
+       ]
+     },
+     "positive rep stosq": {
+@@ -1046,6 +1046,7 @@
+       ],
+       "ExpectedArm64ASM": [
+         "mov w20, #0x1",
++        "strb w20, [x28, #1018]",
+         "mov x0, x7",
+         "mov x1, x11",
+         "cbz x0, #+0x58",
+@@ -1071,8 +1072,7 @@
+         "sub x0, x0, #0x1 (1)",
+         "cbnz x0, #-0x8",
+         "add x11, x11, x7, lsl #3",
+-        "mov w7, #0x0",
+-        "strb w20, [x28, #1018]"
++        "mov w7, #0x0"
+       ]
+     },
+     "negative rep stosb": {
+@@ -1088,20 +1088,20 @@
+       ],
+       "ExpectedArm64ASM": [
+         "mov x20, #0xffffffffffffffff",
+-        "uxtb w21, w4",
++        "strb w20, [x28, #1018]",
++        "uxtb w20, w4",
+         "mov x0, x7",
+         "mov x1, x11",
+         "cbz x0, #+0x24",
+         "sub x1, x1, x0",
+         "add x1, x1, #0x1 (1)",
+         "mrs x2, nzcv",
+-        "setp [x1]!, x0!, x21",
+-        "setm [x1]!, x0!, x21",
+-        "sete [x1]!, x0!, x21",
++        "setp [x1]!, x0!, x20",
++        "setm [x1]!, x0!, x20",
++        "sete [x1]!, x0!, x20",
+         "msr nzcv, x2",
+         "sub x11, x11, x7",
+-        "mov w7, #0x0",
+-        "strb w20, [x28, #1018]"
++        "mov w7, #0x0"
+       ]
+     },
+     "negative rep stosw": {
+@@ -1117,14 +1117,15 @@
+       ],
+       "ExpectedArm64ASM": [
+         "mov x20, #0xffffffffffffffff",
+-        "uxth w21, w4",
++        "strb w20, [x28, #1018]",
++        "uxth w20, w4",
+         "mov x0, x7",
+         "mov x1, x11",
+         "cbz x0, #+0x60",
+         "sub x1, x1, #0x1e (30)",
+         "sub x0, x0, #0x10 (16)",
+         "tbnz x0, #63, #+0x3c",
+-        "dup v1.8h, w21",
++        "dup v1.8h, w20",
+         "sub x0, x0, #0x10 (16)",
+         "tbnz x0, #63, #+0x14",
+         "stp q1, q1, [x1], #-32",
+@@ -1141,12 +1142,11 @@
+         "add x0, x0, #0x10 (16)",
+         "cbz x0, #+0x14",
+         "add x1, x1, #0x1e (30)",
+-        "strh w21, [x1], #-2",
++        "strh w20, [x1], #-2",
+         "sub x0, x0, #0x1 (1)",
+         "cbnz x0, #-0x8",
+         "sub x11, x11, x7, lsl #1",
+-        "mov w7, #0x0",
+-        "strb w20, [x28, #1018]"
++        "mov w7, #0x0"
+       ]
+     },
+     "negative rep stosd": {
+@@ -1162,14 +1162,15 @@
+       ],
+       "ExpectedArm64ASM": [
+         "mov x20, #0xffffffffffffffff",
+-        "mov w21, w4",
++        "strb w20, [x28, #1018]",
++        "mov w20, w4",
+         "mov x0, x7",
+         "mov x1, x11",
+         "cbz x0, #+0x60",
+         "sub x1, x1, #0x1c (28)",
+         "sub x0, x0, #0x8 (8)",
+         "tbnz x0, #63, #+0x3c",
+-        "dup v1.4s, w21",
++        "dup v1.4s, w20",
+         "sub x0, x0, #0x8 (8)",
+         "tbnz x0, #63, #+0x14",
+         "stp q1, q1, [x1], #-32",
+@@ -1186,12 +1187,11 @@
+         "add x0, x0, #0x8 (8)",
+         "cbz x0, #+0x14",
+         "add x1, x1, #0x1c (28)",
+-        "str w21, [x1], #-4",
++        "str w20, [x1], #-4",
+         "sub x0, x0, #0x1 (1)",
+         "cbnz x0, #-0x8",
+         "sub x11, x11, x7, lsl #2",
+-        "mov w7, #0x0",
+-        "strb w20, [x28, #1018]"
++        "mov w7, #0x0"
+       ]
+     },
+     "negative rep stosq": {
+@@ -1207,6 +1207,7 @@
+       ],
+       "ExpectedArm64ASM": [
+         "mov x20, #0xffffffffffffffff",
++        "strb w20, [x28, #1018]",
+         "mov x0, x7",
+         "mov x1, x11",
+         "cbz x0, #+0x60",
+@@ -1234,8 +1235,7 @@
+         "sub x0, x0, #0x1 (1)",
+         "cbnz x0, #-0x8",
+         "sub x11, x11, x7, lsl #3",
+-        "mov w7, #0x0",
+-        "strb w20, [x28, #1018]"
++        "mov w7, #0x0"
+       ]
+     },
+     "Sekiro spill block": {

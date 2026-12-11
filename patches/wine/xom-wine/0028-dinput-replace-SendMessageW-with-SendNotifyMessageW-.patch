@@ -1,0 +1,24 @@
+From 8e36a299b2b5c9a00bc38bae5065d1922e4b43bb Mon Sep 17 00:00:00 2001
+From: Marc-Aurel Zent <mzent@codeweavers.com>
+Date: Fri, 18 Sep 2026 13:11:50 +0200
+Subject: [PATCH 28/28] dinput: replace SendMessageW with SendNotifyMessageW in
+ cbt_hook_proc.
+
+(cherry picked from commit 58d4407e1b9c7248ce52f87e8ad5550f441836fb)
+---
+ dlls/dinput/dinput_main.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/dlls/dinput/dinput_main.c b/dlls/dinput/dinput_main.c
+index 6062ff47abe..55a421e54f2 100644
+--- a/dlls/dinput/dinput_main.c
++++ b/dlls/dinput/dinput_main.c
+@@ -175,7 +175,7 @@ static LRESULT CALLBACK cbt_hook_proc( int code, WPARAM wparam, LPARAM lparam )
+     {
+         CBTACTIVATESTRUCT *data = (CBTACTIVATESTRUCT *)lparam;
+         handle_foreground_lost( data->hWndActive );
+-        SendMessageW( di_em_win, INPUT_THREAD_NOTIFY, NOTIFY_REFRESH_DEVICES, 0 );
++        SendNotifyMessageW( di_em_win, INPUT_THREAD_NOTIFY, NOTIFY_REFRESH_DEVICES, 0 );
+     }
+ 
+     return CallNextHookEx( 0, code, wparam, lparam );

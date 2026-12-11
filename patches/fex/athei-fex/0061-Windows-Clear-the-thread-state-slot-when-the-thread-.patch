@@ -1,0 +1,57 @@
+From ce48026b966325b2a8f9a80571ea57ae0ace9466 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Sat, 5 Dec 2026 02:31:04 -0500
+Subject: [PATCH 61/62] Windows: Clear the thread state slot when the thread's
+ state is freed
+
+BTCpuThreadTerm and ThreadTerm freed a thread's FEX state but left its
+pointer in the thread's slot: TLS slot 14 of the 64-bit TEB under WOW64,
+EmulatorData[1] of the CPU area under ARM64EC. These readers take a null
+slot for a thread without FEX state and check nothing else, so a call
+of one of them on the thread after the teardown read freed memory:
+
+- WOW64: BTCpuResetToConsistentState and its Impl,
+  __wine_fix_memory_info, __wine_notify_memory_write and
+  BTCpuNotifyReadFile.
+- ARM64EC: ResetToConsistentState, the memory, section, instruction
+  cache and ReadFile notifications, __wine_fix_memory_info and
+  __wine_notify_memory_write.
+
+Wine runs no x86 code and calls no notification on the thread after the
+teardown, but it calls BTCpuResetToConsistentState and
+ResetToConsistentState for every exception in the process, also one in
+the rest of the thread's exit.
+
+Clear the slot in the teardown before anything of the state is freed.
+Another thread is suspended there and killed next, as before.
+---
+ Source/Windows/ARM64EC/Module.cpp | 2 ++
+ Source/Windows/WOW64/Module.cpp   | 2 ++
+ 2 files changed, 4 insertions(+)
+
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 4baee4958..5377ab60b 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1755,6 +1755,8 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
+     }
+   }
+   auto ThreadState = CPUArea.ThreadState();
++  // The readers of the slot take a null one for a thread without FEX state, see ResetToConsistentState
++  CPUArea.ThreadState() = nullptr;
+ 
+   // The doorbell is part of the frame freed below. The hardware TSO hooks in Module.S read through this pointer on
+   // the syscalls that follow (NtTerminateThread), so they must not see a stale one. Another thread is suspended here
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index c4043bab3..239120691 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -1304,6 +1304,8 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
+     }
+     auto ThreadState = TLS.ThreadState();
+ 
++    // The readers of the slot take a null one for a thread without FEX state, see BTCpuResetToConsistentStateImpl
++    TLS.ThreadState() = nullptr;
+     if (!Self) {
+       TLS.CpuArea() = nullptr;
+     }

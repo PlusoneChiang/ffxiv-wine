@@ -1,0 +1,554 @@
+From 426f5df3f5c5da898a038141ad907a9b7cbfc814 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Wed, 11 Nov 2026 20:58:28 +0400
+Subject: [PATCH 39/62] FEXCore: Compile a block again if the guest wrote to it
+ meanwhile
+
+A compile has the frontend trap writes to its pages only once the code
+is emitted. A guest write that landed after the decoder read the bytes
+and before that trap took no fault, so nothing invalidated the block,
+and it entered the lookup cache with the old code. The writing thread's
+next call then ran what it had just overwritten, as did every other
+thread until something else invalidated the page.
+
+Keep what the decoder read of each instruction in a range the guest can
+write to, and compare it with the guest's memory once the pages are
+trapped. From then on a write faults and waits for the code
+invalidation mutex, so a block that passes holds the code in memory
+until it is invalidated. On a difference the block is dropped and
+compiled again with the mutex still held, after trapping its pages
+again: no write fault can make them writable in between, so the next
+attempt only fails for code on other pages, or for a page a guest
+syscall made writable meanwhile. The fourth attempt is kept unchecked,
+which bounds the work where the frontend traps nothing, as with SMC
+checks off.
+
+The decoder reads each byte it decodes from once, so the kept bytes
+are what the instruction was decoded from. For that, ReadData stores
+its field in Instruction as ReadByte does, in every build, from the
+value it returns.
+
+A disk cache hit has the same window: its pages are trapped after
+Lookup read the guest's code. Lookup now copies the guest's code of the
+entry once, hashes that copy and relocates the hit from it, as the
+patchable relocations take fields of the guest's instructions. A hit in
+writable memory is compared with the guest's code once its pages are
+trapped and dropped on a difference, as a compile is.
+
+The trap stays at the end of the compile. Trapping a page before the
+decoder reads it would close the window too, but then a write to the
+page faults during the whole compile, also one to bytes that are not
+code. Each such fault waits for the compile to end and then drops
+every block of the page.
+
+AddBlockExecutableRange told a second compile of a page that the page
+holds code before the first compile had trapped it. It now runs the
+trap with the lookup cache lock held.
+
+This also covers FEX_SMCCHECKS=full. Its run-time check compares with
+a CRC that IR generation computes from memory, not from the decoded
+bytes, so it missed a write during the decode.
+---
+ FEXCore/Source/Interface/Context/Context.h  |  9 ++-
+ FEXCore/Source/Interface/Core/CodeCache.cpp | 83 ++++++++++++++++-----
+ FEXCore/Source/Interface/Core/Core.cpp      | 46 +++++++++++-
+ FEXCore/Source/Interface/Core/DiskCache.cpp | 21 ++++--
+ FEXCore/Source/Interface/Core/DiskCache.h   |  7 ++
+ FEXCore/Source/Interface/Core/Frontend.cpp  | 31 +++++++-
+ FEXCore/Source/Interface/Core/Frontend.h    | 20 ++++-
+ FEXCore/Source/Interface/Core/LookupCache.h |  9 ++-
+ 8 files changed, 192 insertions(+), 34 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 28a186d77..45ea31aef 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -128,10 +128,11 @@ public:
+   [[nodiscard]]
+   bool ApplyCodeRelocations(uint64_t GuestDelta, std::span<std::byte> Code, std::span<const CPU::Relocation> Relocations, bool ForStorage);
+ 
+-  // Same but on disk cache packed relocations
++  // Same but on disk cache packed relocations. The patchable ones take their fields from GuestCode, the guest's code from
++  // GuestDelta.
+   [[nodiscard]]
+   bool ApplyPackedCodeRelocations(uint64_t GuestDelta, std::span<std::byte> Code, std::span<const DiskCache::BlobSmallRelocation> SmallRelocs,
+-                                  std::span<const DiskCache::BlobThunkRelocation> ThunkRelocs);
++                                  std::span<const DiskCache::BlobThunkRelocation> ThunkRelocs, std::span<const uint8_t> GuestCode);
+ };
+ 
+ class ContextImpl final : public FEXCore::Context::Context, public CPU::SharedCodeBufferManager {
+@@ -436,6 +437,10 @@ public:
+   [[nodiscard]]
+   CompileCodeResult CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst = 0);
+   uintptr_t CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst = 0);
++  // One attempt of CompileBlock, with the code invalidation mutex held. With CheckWritableCode, it has no result if the
++  // guest wrote to the code while it was compiled.
++  std::optional<uintptr_t>
++  TryCompileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst, bool CheckWritableCode);
+   uintptr_t CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
+ 
+   FEXCore::JITSymbols Symbols;
+diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
+index a05c9556c..67ee973e8 100644
+--- a/FEXCore/Source/Interface/Core/CodeCache.cpp
++++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
+@@ -24,6 +24,7 @@
+ 
+ #include <algorithm>
+ #include <git_version.h>
++#include <optional>
+ 
+ #include <span>
+ #include <xxhash.h>
+@@ -537,9 +538,22 @@ ApplyRIPMoveRelocation(ContextImpl& CTX, uint64_t GuestRIP, uint8_t RegisterInde
+   Emitter.LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Register(RegisterIndex), Pointer, CPU::Arm64Emitter::PadType::DOPAD);
+ }
+ 
+-static inline int64_t ReadLiveGuestData(uint64_t SiteAddress, uint8_t ValueSize) {
++// The bytes of the site from the copy of the guest's code the disk cache checked the hit against, so that the hit is
++// built from one copy, see DiskCache::GuestCodeUnchanged. nullopt if the copy doesn't hold the site.
++static inline std::optional<std::span<const uint8_t>> GuestSiteBytes(std::span<const uint8_t> GuestCode, uint32_t SiteOffset, uint8_t ValueSize) {
++  if (uint64_t {SiteOffset} + ValueSize > GuestCode.size()) {
++    return std::nullopt;
++  }
++  return GuestCode.subspan(SiteOffset, ValueSize);
++}
++
++static inline std::optional<int64_t> ReadGuestData(std::span<const uint8_t> GuestCode, uint32_t SiteOffset, uint8_t ValueSize) {
+   uint64_t Raw = 0;
+-  memcpy(&Raw, reinterpret_cast<const void*>(SiteAddress), ValueSize);
++  const auto Site = GuestSiteBytes(GuestCode, SiteOffset, ValueSize);
++  if (!Site || ValueSize > sizeof(Raw)) {
++    return std::nullopt;
++  }
++  memcpy(&Raw, Site->data(), ValueSize);
+   // manual sign-extension from guest live bytes
+   if (ValueSize == 1) {
+     return (int8_t)Raw;
+@@ -552,28 +566,51 @@ static inline int64_t ReadLiveGuestData(uint64_t SiteAddress, uint8_t ValueSize)
+   }
+ }
+ 
+-static inline void ApplyPatchableDataRelocation(uint64_t SiteAddress, uint8_t ValueSize, uint8_t RegisterIndex, CPU::Arm64Emitter& Emitter) {
+-  Emitter.LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Register(RegisterIndex), ReadLiveGuestData(SiteAddress, ValueSize),
+-                       CPU::Arm64Emitter::PadType::DOPAD);
++static inline bool ApplyPatchableDataRelocation(std::span<const uint8_t> GuestCode, uint32_t SiteOffset, uint8_t ValueSize,
++                                                uint8_t RegisterIndex, CPU::Arm64Emitter& Emitter) {
++  const auto Value = ReadGuestData(GuestCode, SiteOffset, ValueSize);
++  if (!Value) {
++    return false;
++  }
++  Emitter.LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Register(RegisterIndex), *Value, CPU::Arm64Emitter::PadType::DOPAD);
++  return true;
+ }
+ 
+-static inline void ApplyPatchableRIPLiteralRelocation(uint64_t SiteAddress, uint8_t ValueSize, CPU::Arm64Emitter& Emitter) {
+-  Emitter.dc64(SiteAddress + ValueSize + ReadLiveGuestData(SiteAddress, ValueSize));
++static inline bool ApplyPatchableRIPLiteralRelocation(uint64_t GuestEntry, std::span<const uint8_t> GuestCode, uint32_t SiteOffset,
++                                                      uint8_t ValueSize, CPU::Arm64Emitter& Emitter) {
++  const auto Value = ReadGuestData(GuestCode, SiteOffset, ValueSize);
++  if (!Value) {
++    return false;
++  }
++  Emitter.dc64(GuestEntry + SiteOffset + ValueSize + *Value);
++  return true;
+ }
+ 
+-static inline void ApplyPatchableRIPMoveRelocation(uint64_t SiteAddress, uint8_t ValueSize, uint8_t RegisterIndex, CPU::Arm64Emitter& Emitter) {
+-  const uint64_t Target = SiteAddress + ValueSize + ReadLiveGuestData(SiteAddress, ValueSize);
++static inline bool ApplyPatchableRIPMoveRelocation(uint64_t GuestEntry, std::span<const uint8_t> GuestCode, uint32_t SiteOffset,
++                                                   uint8_t ValueSize, uint8_t RegisterIndex, CPU::Arm64Emitter& Emitter) {
++  const auto Value = ReadGuestData(GuestCode, SiteOffset, ValueSize);
++  if (!Value) {
++    return false;
++  }
++  const uint64_t Target = GuestEntry + SiteOffset + ValueSize + *Value;
+   Emitter.LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Register(RegisterIndex), Target, CPU::Arm64Emitter::PadType::DOPAD);
++  return true;
+ }
+ 
+-static inline void ApplyPatchableCRCMoveRelocation(uint64_t SiteAddress, uint8_t ValueSize, uint8_t RegisterIndex, CPU::Arm64Emitter& Emitter) {
+-  const uint64_t Target = FEXCore::Utils::crc32(reinterpret_cast<const uint8_t*>(SiteAddress), ValueSize);
++static inline bool ApplyPatchableCRCMoveRelocation(std::span<const uint8_t> GuestCode, uint32_t SiteOffset, uint8_t ValueSize,
++                                                   uint8_t RegisterIndex, CPU::Arm64Emitter& Emitter) {
++  const auto Site = GuestSiteBytes(GuestCode, SiteOffset, ValueSize);
++  if (!Site) {
++    return false;
++  }
++  const uint64_t Target = FEXCore::Utils::crc32(Site->data(), ValueSize);
+   Emitter.LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Register(RegisterIndex), Target, CPU::Arm64Emitter::PadType::DOPAD);
++  return true;
+ }
+ 
+ bool CodeCache::ApplyPackedCodeRelocations(uint64_t GuestEntry, std::span<std::byte> Code,
+                                            std::span<const DiskCache::BlobSmallRelocation> SmallRelocs,
+-                                           std::span<const DiskCache::BlobThunkRelocation> ThunkRelocs) {
++                                           std::span<const DiskCache::BlobThunkRelocation> ThunkRelocs, std::span<const uint8_t> GuestCode) {
+   CPU::Arm64Emitter Emitter(&CTX, Code.data(), Code.size_bytes());
+   for (auto& Reloc : SmallRelocs) {
+     LOGMAN_THROW_A_FMT(Reloc.Offset < Code.size_bytes(), "Invalid relocation offset");
+@@ -592,22 +629,30 @@ bool CodeCache::ApplyPackedCodeRelocations(uint64_t GuestEntry, std::span<std::b
+       break;
+     }
+     case FEXCore::CPU::RelocationTypes::RELOC_GUEST_PATCHABLE_DATA_MOVE: {
+-      ApplyPatchableDataRelocation(GuestEntry + Reloc.PatchableData.SiteOffset, Reloc.PatchableData.ValueSize,
+-                                   Reloc.PatchableData.RegisterIndex, Emitter);
++      if (!ApplyPatchableDataRelocation(GuestCode, Reloc.PatchableData.SiteOffset, Reloc.PatchableData.ValueSize,
++                                        Reloc.PatchableData.RegisterIndex, Emitter)) {
++        return false;
++      }
+       break;
+     }
+     case FEXCore::CPU::RelocationTypes::RELOC_GUEST_PATCHABLE_RIP_LITERAL: {
+-      ApplyPatchableRIPLiteralRelocation(GuestEntry + Reloc.PatchableData.SiteOffset, Reloc.PatchableData.ValueSize, Emitter);
++      if (!ApplyPatchableRIPLiteralRelocation(GuestEntry, GuestCode, Reloc.PatchableData.SiteOffset, Reloc.PatchableData.ValueSize, Emitter)) {
++        return false;
++      }
+       break;
+     }
+     case FEXCore::CPU::RelocationTypes::RELOC_GUEST_PATCHABLE_RIP_MOVE: {
+-      ApplyPatchableRIPMoveRelocation(GuestEntry + Reloc.PatchableData.SiteOffset, Reloc.PatchableData.ValueSize,
+-                                      Reloc.PatchableData.RegisterIndex, Emitter);
++      if (!ApplyPatchableRIPMoveRelocation(GuestEntry, GuestCode, Reloc.PatchableData.SiteOffset, Reloc.PatchableData.ValueSize,
++                                           Reloc.PatchableData.RegisterIndex, Emitter)) {
++        return false;
++      }
+       break;
+     }
+     case FEXCore::CPU::RelocationTypes::RELOC_GUEST_PATCHABLE_CRC_MOVE: {
+-      ApplyPatchableCRCMoveRelocation(GuestEntry + Reloc.PatchableData.SiteOffset, Reloc.PatchableData.ValueSize,
+-                                      Reloc.PatchableData.RegisterIndex, Emitter);
++      if (!ApplyPatchableCRCMoveRelocation(GuestCode, Reloc.PatchableData.SiteOffset, Reloc.PatchableData.ValueSize,
++                                           Reloc.PatchableData.RegisterIndex, Emitter)) {
++        return false;
++      }
+       break;
+     }
+     default: ERROR_AND_DIE_FMT("Unknown packed relocation type {}", ToUnderlying((CPU::RelocationTypes)Reloc.Type));
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index ffdba7db4..50d33ac7d 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -886,6 +886,20 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+   // Invalidate might take a unique lock on this, to guarantee that during invalidation no code gets compiled
+   auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
+ 
++  // An attempt fails when the guest wrote to its code while it ran, and leaves the pages of that code trapped for
++  // writes. The lock stays held, so no write fault can make them writable again before the next attempt has read them,
++  // and that one only fails for code on other pages or for a page a guest syscall made writable meanwhile. The last
++  // attempt isn't checked: where the frontend traps nothing, a guest that keeps writing would fail every one.
++  static constexpr int MaxAttempts = 4;
++  for (int Attempt = 1;; ++Attempt) {
++    if (const auto HostCode = TryCompileBlock(Thread, GuestRIP, MaxInst, Attempt < MaxAttempts)) {
++      return *HostCode;
++    }
++  }
++}
++
++std::optional<uintptr_t>
++ContextImpl::TryCompileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst, bool CheckWritableCode) {
+   // Is the code in the cache?
+   // The backends only check L1 and L2, not L3
+   if (auto HostCode = Thread->LookupCache->FindBlock(Thread, GuestRIP)) {
+@@ -904,9 +918,20 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+       auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit->HostCode);
+       if (LoadedCode.BlockBegin) {
+         for (auto& CodePage : Hit->GuestPages) {
+-          if (Thread->LookupCache->AddBlockExecutableRange(Thread, Hit->EntryPointRIPs, CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
++          Thread->LookupCache->AddBlockExecutableRange(Thread, Hit->EntryPointRIPs, CodePage, FEXCore::Utils::FEX_PAGE_SIZE, [&] {
++            SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
++          });
++        }
++
++        // A write that got in after Lookup copied the guest's code took no fault, as for a compile below
++        if (CheckWritableCode && Hit->Writable && !DiskCache.GuestCodeUnchanged(GuestRIP, *Hit)) {
++          for (auto CodePage : Hit->GuestPages) {
+             SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+           }
++          Thread->FrontendDecoder->DelayedDisownBuffer();
++          Thread->FrontendDecoder->ValidateDisownedOrFree();
++          Thread->OpDispatcher->ValidateDisownedOrFree();
++          return std::nullopt;
+         }
+ 
+         LOGMAN_THROW_A_FMT(Hit->EntryPointRIPs.size() == Hit->EntryPointHostOffsets.size(), "Mismatched Disk Cache entrypoint pairs!");
+@@ -1000,9 +1025,26 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+     CodePages.reserve(BlockInfo->CodePages.size());
+     CodePages.insert(CodePages.end(), BlockInfo->CodePages.begin(), BlockInfo->CodePages.end());
+     for (auto CodePage : BlockInfo->CodePages) {
+-      if (Thread->LookupCache->AddBlockExecutableRange(Thread, BlockInfo->EntryPoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
++      Thread->LookupCache->AddBlockExecutableRange(Thread, BlockInfo->EntryPoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE, [&] {
++        SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
++      });
++    }
++
++    // The frontend only traps writes to a page from here on. A write that got in after the decoder read the page took
++    // no fault, so nothing invalidates a block compiled from the bytes before it: check that the decoder's bytes are
++    // still there. A later write faults and waits for this compile before it invalidates the page.
++    if (CheckWritableCode && BlockInfo->InWritableRange && !Thread->FrontendDecoder->WritableCodeUnchanged()) {
++      // A page that held code already wasn't trapped above, and a guest syscall may have made it writable again, which
++      // invalidates it only after this compile. So trap them all for the next attempt.
++      for (auto CodePage : BlockInfo->CodePages) {
+         SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+       }
++      if (!CodeCache.IsGeneratingCache) {
++        Thread->CPUBackend->ClearRelocations();
++      }
++      Thread->FrontendDecoder->ValidateDisownedOrFree();
++      Thread->OpDispatcher->ValidateDisownedOrFree();
++      return std::nullopt;
+     }
+   }
+ 
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.cpp b/FEXCore/Source/Interface/Core/DiskCache.cpp
+index 668f001f5..c12cccd59 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.cpp
++++ b/FEXCore/Source/Interface/Core/DiskCache.cpp
+@@ -618,6 +618,9 @@ namespace DiskCache {
+       MakeLookupKey(Thread, *GuestCodeKey, RangeInfo.Writable, GuestRIP == CTX->GetMonoBackPatcherBlock().load(std::memory_order_relaxed));
+ 
+     XXH128_hash_t LiveGuestHash;
++    // The guest's code from GuestRIP that LiveGuestHash was taken of. A hit is relocated with it and checked against it
++    // once its pages are trapped, so no write after the copy is lost, see GuestCodeUnchanged.
++    fextl::vector<uint8_t> LiveGuestCode;
+     uint64_t LastFootprintHashed = 0;
+     bool FirstHash = true; // 0 is probably a valid footprint hash so we need an extra bit there
+     bool TriedMainEntry = false;
+@@ -717,11 +720,13 @@ namespace DiskCache {
+       {
+         IndexEntry& Entry = *EntryUnderReview;
+         // only renew the hash if the candidate footprint is different than previous
+-        if (FirstHash || LastFootprintHashed != CurrentFootprint) {
++        if (FirstHash || LastFootprintHashed != CurrentFootprint || LiveGuestCode.size() != Entry.GuestSize) {
++          LiveGuestCode.resize(Entry.GuestSize);
++          memcpy(LiveGuestCode.data(), reinterpret_cast<const void*>(GuestRIP), Entry.GuestSize);
+           XXH3_state_t HashState;
+           XXH3_128bits_reset(&HashState);
+           for (uint32_t i = 0; i < Entry.GuestExtents.size(); i += 2) {
+-            XXH3_128bits_update(&HashState, reinterpret_cast<uint8_t*>(GuestRIP) + Entry.GuestExtents[i], Entry.GuestExtents[i + 1]);
++            XXH3_128bits_update(&HashState, LiveGuestCode.data() + Entry.GuestExtents[i], Entry.GuestExtents[i + 1]);
+           }
+           LiveGuestHash = XXH3_128bits_digest(&HashState);
+           LastFootprintHashed = CurrentFootprint;
+@@ -735,7 +740,7 @@ namespace DiskCache {
+           fextl::vector<uint8_t> GuestCode(Entry.GuestSize);
+           if (Entry.Size >= Entry.GuestSize && Entry.DB && Entry.DB->ReadCacheBlob(Entry.Offset + Entry.Size - Entry.GuestSize, GuestCode)) {
+             const uint8_t* CachedGuest = GuestCode.data();
+-            const uint8_t* LiveGuest = reinterpret_cast<const uint8_t*>(GuestRIP);
++            const uint8_t* LiveGuest = LiveGuestCode.data();
+             uint64_t DiffCount = 0;
+             uint64_t DiffOffset = 0;
+             for (uint32_t i = 0; i < Entry.GuestExtents.size(); i += 2) {
+@@ -758,7 +763,7 @@ namespace DiskCache {
+             }
+             if (DiffCount) {
+               uint64_t DiffStart = DiffOffset >= 8 ? DiffOffset - 8 : 0;
+-              uint64_t DiffContextBytes = std::min<uint64_t>(16, Entry.GuestSize - DiffStart);
++              uint64_t DiffContextBytes = std::min<uint64_t>(16, std::min<uint64_t>(Entry.GuestSize, LiveGuestCode.size()) - DiffStart);
+               auto LiveDump = fmt::join(std::span<const uint8_t> {LiveGuest + DiffStart, DiffContextBytes}, " ");
+               auto CacheDump = fmt::join(std::span<const uint8_t> {CachedGuest + DiffStart, DiffContextBytes}, " ");
+               auto KeyPrefix = (Region && Region->FileStartVA) ? "file" : "anon";
+@@ -870,13 +875,19 @@ namespace DiskCache {
+       EntryPointRip += GuestRIP;
+     }
+ 
+-    if (!CTX->CodeCache.ApplyPackedCodeRelocations(GuestRIP, std::as_writable_bytes(HitData.HostCode), SmallRelocs, ThunkRelocs)) {
++    if (!CTX->CodeCache.ApplyPackedCodeRelocations(GuestRIP, std::as_writable_bytes(HitData.HostCode), SmallRelocs, ThunkRelocs, LiveGuestCode)) {
+       return std::nullopt;
+     }
+ 
++    HitData.GuestCode = std::move(LiveGuestCode);
++    HitData.Writable = RangeInfo.Writable;
+     return HitData;
+   }
+ 
++  bool DiskCache::GuestCodeUnchanged(uint64_t GuestRIP, const CodeHitData& Hit) const {
++    return memcmp(reinterpret_cast<const void*>(GuestRIP), Hit.GuestCode.data(), Hit.GuestCode.size()) == 0;
++  }
++
+   void DiskCache::Validate(uint64_t GuestCodeKey, const CodeHitData& Hit, const CPU::CPUBackend::CompiledCode& CompiledCode,
+                            std::optional<ExecutableFileSectionInfo> Region) {
+     if (!Validation) {
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index 447e3e48c..f1ef52d95 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -120,6 +120,10 @@ namespace DiskCache {
+     std::span<const uint64_t> GuestPages;
+     std::span<uint64_t> EntryPointRIPs;
+     std::span<const uint32_t> EntryPointHostOffsets;
++    // The guest's code from the block's GuestRIP as Lookup copied it, which the hit was checked against and relocated
++    // with, and whether it is in writable memory, see GuestCodeUnchanged
++    fextl::vector<uint8_t> GuestCode;
++    bool Writable {};
+ 
+     // the spans above point to memory owned by the Blob vec, so it's important this can't be copied
+     CodeHitData() = default;
+@@ -199,6 +203,9 @@ namespace DiskCache {
+     bool Store(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP, uint64_t GuestCodeKey,
+                std::span<const uint8_t> GuestCode, const CPU::CPUBackend::CompiledCode& CompiledCode,
+                std::span<const FEXCore::CPU::Relocation> Relocations, const Frontend::Decoder::DecodedBlockInformation* DecodedBlockInfo);
++    // Whether the guest's code at GuestRIP is still Hit.GuestCode, for a hit in writable memory once its pages are
++    // trapped, as Decoder::WritableCodeUnchanged does for a compile
++    bool GuestCodeUnchanged(uint64_t GuestRIP, const CodeHitData& Hit) const;
+ 
+     bool IsWritingDiskCache() const {
+       return WritingDiskCache;
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 1ba8e44b7..03e1a175c 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -15,6 +15,7 @@ $end_info$
+ #include <array>
+ #include <algorithm>
+ #include <cstring>
++#include <utility>
+ #include <FEXCore/Config/Config.h>
+ #include <FEXCore/Core/X86Enums.h>
+ #include <FEXCore/HLE/SyscallHandler.h>
+@@ -167,7 +168,8 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
+ 
+   uint64_t Res = 0;
+   uint64_t Address = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize);
+-  LastFieldReadOffset = (uint8_t)InstructionSize;
++  const uint8_t FieldOffset = InstructionSize;
++  LastFieldReadOffset = FieldOffset;
+   LastFieldReadSize = Size;
+   // See ReadByte
+   auto ReadableSize = HitNonExecutableRange ? 0 : CheckRangeExecutable(Address, Size);
+@@ -192,6 +194,15 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
+     HitNonExecutableRange = true;
+   }
+ 
++  // WritableCodeUnchanged compares Instruction with the guest's memory, so it gets the bytes this read took, not a
++  // second read of them. A field that wasn't read, or that ends past the length limit, ends what is compared. All of
++  // Res is stored, which needs no call: the bytes past the field are zero, as they were, until a later read stores them.
++  if (ReadableSize == Size && size_t {FieldOffset} + Size <= MAX_INST_SIZE) [[likely]] {
++    std::memcpy(&Instruction[FieldOffset], &Res, sizeof(Res));
++  } else {
++    UnfetchedOffset = std::min(UnfetchedOffset, FieldOffset);
++  }
++
+   if (Relocations) {
+     uint32_t SectionOffset = static_cast<uint32_t>(Address - SectionMinAddress);
+     if (auto It = Relocations->find(SectionOffset); It != Relocations->end()) {
+@@ -689,6 +700,7 @@ Decoder::DecodedBlockStatus Decoder::NormalOp(const FEXCore::X86Tables::X86InstI
+   } else {
+     // All real x86 instructions have byte sizes that are 8-bytes or less.
+     // Thunk instruction has an additional 32-byte SHA256 payload that needs to be accounted for.
++    UnfetchedOffset = std::min(UnfetchedOffset, InstructionSize);
+     InstructionSize += Bytes;
+     Bytes = 0;
+   }
+@@ -885,6 +897,7 @@ Decoder::DecodedBlockStatus Decoder::NormalOpHeader(const FEXCore::X86Tables::X8
+ 
+ Decoder::DecodedBlockStatus Decoder::DecodeInstructionImpl(uint64_t PC) {
+   InstructionSize = 0;
++  UnfetchedOffset = MAX_INST_SIZE;
+   LastEscapePrefix = 0;
+   Instruction.fill(0);
+ 
+@@ -1660,7 +1673,16 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+       }
+ 
+       LastFieldReadSize = 0;
++      // Cleared so that it says after the decode whether this instruction has a byte in a writable range
++      const bool WasInWritableRange = std::exchange(BlockInfo.InWritableRange, false);
+       BlockIt->BlockStatus = DecodeInstruction(OpAddress);
++      if (BlockInfo.InWritableRange) {
++        auto& Inst = WritableInsts.emplace_back();
++        Inst.Address = OpAddress;
++        Inst.Size = std::min(InstructionSize, UnfetchedOffset);
++        std::copy_n(Instruction.begin(), Inst.Bytes.size(), Inst.Bytes.begin());
++      }
++      BlockInfo.InWritableRange |= WasInWritableRange;
+       if (HitBadRelocation) {
+         BlockInfo.TotalInstructionCount = 0;
+         BlockInfo.Blocks = {*BlockIt};
+@@ -1796,6 +1818,12 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+   }
+ }
+ 
++bool Decoder::WritableCodeUnchanged() const {
++  return std::ranges::all_of(WritableInsts, [](const WritableInst& Inst) {
++    return std::memcmp(reinterpret_cast<const void*>(Inst.Address), Inst.Bytes.data(), Inst.Size) == 0;
++  });
++}
++
+ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst) {
+   FEXCORE_PROFILE_SCOPED("DecodeInstructions");
+   BlockInfo.TotalInstructionCount = 0;
+@@ -1846,6 +1874,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
+ 
+   BlockInfo.CodePages = {CurrentCodePage};
+   BlockInfo.InWritableRange = false;
++  WritableInsts.clear();
+ 
+   EntryBlock = true;
+   FinalInstruction = false;
+diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
+index 92f6c8853..c2a3c7284 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEXCore/Source/Interface/Core/Frontend.h
+@@ -96,6 +96,10 @@ public:
+     ExecutableRangeBase = ExecutableRangeEnd = 0;
+   }
+ 
++  // Whether the instructions decoded from ranges the guest can write to are still in its memory as the decoder read
++  // them. The caller has their pages trapped for writes, so the answer holds until a write faults.
++  bool WritableCodeUnchanged() const;
++
+ private:
+   // To pass any information from instruction prefixes
+   // down into the actual instruction handling machinery.
+@@ -192,11 +196,23 @@ private:
+ 
+   static constexpr size_t MAX_INST_SIZE = 15;
+   uint8_t InstructionSize {};
+-  // Contains the full decoded instruction, unless it is a `Thunk` instruction.
+-  std::array<uint8_t, MAX_INST_SIZE> Instruction;
++  // Contains the full decoded instruction, unless it is a `Thunk` instruction. ReadData stores a whole uint64_t for a
++  // field that ends within MAX_INST_SIZE, which the room after that is for.
++  std::array<uint8_t, MAX_INST_SIZE + sizeof(uint64_t)> Instruction;
++  // Where the bytes in Instruction end that the decoder read from the guest's memory, if before InstructionSize
++  uint8_t UnfetchedOffset {};
+   uint8_t LastEscapePrefix {};
+   FEXCore::X86Tables::DecodedInst* DecodeInst;
+ 
++  // An instruction with a byte in a range the guest can write to, and what the decoder read of it. The decoder reads
++  // each byte it decodes from once, so the decoded instruction is a function of Bytes alone.
++  struct WritableInst {
++    uint64_t Address;
++    uint8_t Size;
++    std::array<uint8_t, MAX_INST_SIZE> Bytes;
++  };
++  fextl::vector<WritableInst> WritableInsts;
++
+   // This is for multiblock data tracking
+   uint64_t EntryPoint {};
+   uint64_t MaxCondBranchForward {};
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 41bcb3792..fa9741b1d 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -286,14 +286,17 @@ public:
+   GuestToHostMap* Shared = nullptr;
+ 
+   // Appends a list of Block {Address} to CodePages [Start, Start + Length)
+-  // Returns true if new pages are marked as containing code
+-  bool AddBlockExecutableRange(FEXCore::Core::InternalThreadState* Thread, auto& Addresses, uint64_t Start, uint64_t Length) {
++  // Calls OnNewPages if new pages are marked as containing code, with the lock still held: a thread that finds a page
++  // marked relies on what OnNewPages does for it, such as trapping writes to it, being done.
++  void AddBlockExecutableRange(FEXCore::Core::InternalThreadState* Thread, auto& Addresses, uint64_t Start, uint64_t Length, auto&& OnNewPages) {
+     std::optional<FEXCore::SHMStats::AccumulationBlock<uint64_t>> LockTime(
+       Thread->ThreadStats ? &Thread->ThreadStats->AccumulatedCacheWriteLockTime : nullptr);
+     auto lk = Shared->AcquireWriteLock();
+     LockTime.reset();
+ 
+-    return Shared->AddBlockExecutableRange(Addresses, Start, Length, lk);
++    if (Shared->AddBlockExecutableRange(Addresses, Start, Length, lk)) {
++      OnNewPages();
++    }
+   }
+ 
+   // Adds to Guest -> Host code mapping

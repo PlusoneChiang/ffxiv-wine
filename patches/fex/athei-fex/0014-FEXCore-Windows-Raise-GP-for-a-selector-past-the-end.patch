@@ -1,0 +1,845 @@
+From 58645f50f2e8b5bde720f48c8daae5dc6d4e9ae6 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Fri, 23 Oct 2026 12:44:35 +0800
+Subject: [PATCH 14/62] FEXCore, Windows: Raise #GP for a selector past the end
+ of its table
+
+Loading a segment register read the descriptor at the selector's index
+in the GDT or LDT array without checking the index against the size of
+the table. All frontends give FEX 32-entry arrays, unless the Linux
+frontend has a larger LDT from modify_ldt, so a selector such as
+0xbeef read past the array. In 64-bit mode, MOV to FS or GS was a
+decode failure, which on ARM64EC hangs the process. Wine's ntdll
+exception test runs "mov $0xbeef,%ax; mov %ax,%gs" and expects an
+access violation, on both arches.
+
+Keep the number of entries of each table in CPUState, 32 by default as
+before, with the Linux frontend setting the size of the LDT it makes and
+the Windows frontends, which have no LDT, setting 0. Check the selector
+of MOV and POP to a segment register against it and raise #GP before
+the segment register, or for POP RSP, changes.
+
+In 64-bit mode FS and GS are now handled through their selector, with
+the base left to the frontend: MOV and POP set the selector and keep
+the base, and MOV from them and PUSH read the selector. Before, MOV to
+them failed to decode, MOV from them read 0, PUSH pushed the base, and
+POP loaded a base from the descriptor of whatever was popped, so a
+"push %gs; pop %gs" pair, which Wine's test also runs, broke GS.
+
+The Windows frontends report a #GP from these instructions as an access
+violation at an unknown address, as Windows does, instead of
+STATUS_PRIVILEGED_INSTRUCTION.
+---
+ .../Interface/Core/OpcodeDispatcher.cpp       | 99 ++++++++++++++-----
+ .../Source/Interface/Core/OpcodeDispatcher.h  |  5 +
+ FEXCore/include/FEXCore/Core/CoreState.h      |  6 +-
+ .../LinuxSyscalls/x64/Thread.cpp              |  1 +
+ Source/Windows/ARM64EC/Module.cpp             |  2 +
+ Source/Windows/Common/Exception.h             | 26 +++--
+ Source/Windows/WOW64/Module.cpp               |  2 +
+ unittests/ASM/Primary/Primary_8C.asm          | 12 +--
+ unittests/ASM/Primary/Primary_8C_2.asm        | 12 +--
+ .../FlagM/Primary_32Bit.json                  | 52 +++++++++-
+ unittests/InstructionCountCI/Primary.json     | 64 ++++++++++--
+ .../InstructionCountCI/Primary_32Bit.json     | 52 +++++++++-
+ unittests/InstructionCountCI/Secondary.json   | 76 +++++++++-----
+ .../InstructionCountCI/Secondary_32Bit.json   | 52 +++++++++-
+ 14 files changed, 371 insertions(+), 90 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index bded13938..561232ceb 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -411,11 +411,13 @@ void OpDispatchBuilder::PUSHSegmentOp(OpcodeArgs, uint32_t SegmentReg) {
+     case FEXCore::X86Tables::DecodeFlags::FLAG_DS_PREFIX:
+       Src = _LoadContextGPR(SrcSize, offsetof(FEXCore::Core::CPUState, ds_cached));
+       break;
++    // FS and GS are the only segment registers PUSH can name in 64-bit mode. Push their selector, zero extended,
++    // which POP loads back without touching the base.
+     case FEXCore::X86Tables::DecodeFlags::FLAG_FS_PREFIX:
+-      Src = _LoadContextGPR(SrcSize, offsetof(FEXCore::Core::CPUState, fs_cached));
++      Src = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, fs_idx));
+       break;
+     case FEXCore::X86Tables::DecodeFlags::FLAG_GS_PREFIX:
+-      Src = _LoadContextGPR(SrcSize, offsetof(FEXCore::Core::CPUState, gs_cached));
++      Src = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, gs_idx));
+       break;
+     default: FEX_UNREACHABLE;
+     }
+@@ -485,8 +487,15 @@ void OpDispatchBuilder::POPAOp(OpcodeArgs) {
+ void OpDispatchBuilder::POPSegmentOp(OpcodeArgs, uint32_t SegmentReg) {
+   const auto SrcSize = OpSizeFromSrc(Op);
+   const auto DstSize = OpSizeFromDst(Op);
++  const auto GPRSize = GetGPROpSize();
++
++  // An invalid selector raises #GP with RSP and the segment register unchanged, so check it before the pop. The
++  // check ends the block, so the value is loaded again after it.
++  RaiseGPIf(Op, SegmentLoadFaults(_LoadMemGPR(SrcSize, LoadGPRRegister(X86State::REG_RSP), SrcSize), SegmentReg));
+ 
+-  auto NewSegment = Pop(SrcSize);
++  Ref OldSP = LoadGPRRegister(X86State::REG_RSP);
++  Ref NewSegment = _LoadMemGPR(SrcSize, OldSP, SrcSize);
++  StoreGPRRegister(X86State::REG_RSP, Add(GPRSize, OldSP, IR::OpSizeToSize(SrcSize)));
+ 
+   switch (SegmentReg) {
+   case FEXCore::X86Tables::DecodeFlags::FLAG_ES_PREFIX:
+@@ -512,7 +521,11 @@ void OpDispatchBuilder::POPSegmentOp(OpcodeArgs, uint32_t SegmentReg) {
+   default: break; // Do nothing
+   }
+ 
+-  UpdatePrefixFromSegment(NewSegment, SegmentReg);
++  // As for MOV, 64-bit mode keeps the FS and GS bases.
++  if (!Is64BitMode ||
++      (SegmentReg != FEXCore::X86Tables::DecodeFlags::FLAG_FS_PREFIX && SegmentReg != FEXCore::X86Tables::DecodeFlags::FLAG_GS_PREFIX)) {
++    UpdatePrefixFromSegment(NewSegment, SegmentReg);
++  }
+ }
+ 
+ void OpDispatchBuilder::LEAVEOp(OpcodeArgs) {
+@@ -1298,10 +1311,31 @@ void OpDispatchBuilder::MOVSegOp(OpcodeArgs, bool ToSeg) {
+   // selected for the registers
+   // This statement is actually untrue, the instructions will /actually/ load 16bits in to the selector portion of the register!
+   // Tested on a Zen+ CPU, the selector is the portion that is modified!
+-  // We don't currently support FS/GS selector modifying, so this needs to be asserted out
++  // In 64-bit mode FEX keeps the FS and GS bases, which the frontend manages, and only updates the selector.
+   // The loads here also load the selector, NOT the base
+ 
+   if (ToSeg) {
++    uint32_t SegmentReg {};
++    switch (Op->Dest.Data.GPR.GPR) {
++    case FEXCore::X86State::REG_RAX:
++    case FEXCore::X86State::REG_R8: SegmentReg = FEXCore::X86Tables::DecodeFlags::FLAG_ES_PREFIX; break;
++    case FEXCore::X86State::REG_RBX:
++    case FEXCore::X86State::REG_R11: SegmentReg = FEXCore::X86Tables::DecodeFlags::FLAG_DS_PREFIX; break;
++    case FEXCore::X86State::REG_RDX:
++    case FEXCore::X86State::REG_R10: SegmentReg = FEXCore::X86Tables::DecodeFlags::FLAG_SS_PREFIX; break;
++    case FEXCore::X86State::REG_RBP:
++    case FEXCore::X86State::REG_R13: SegmentReg = FEXCore::X86Tables::DecodeFlags::FLAG_GS_PREFIX; break;
++    case FEXCore::X86State::REG_RSP:
++    case FEXCore::X86State::REG_R12: SegmentReg = FEXCore::X86Tables::DecodeFlags::FLAG_FS_PREFIX; break;
++    default: break;
++    }
++
++    if (SegmentReg) {
++      // An invalid selector raises #GP before the segment register changes. The check ends the block, so the source
++      // is loaded again after it.
++      RaiseGPIf(Op, SegmentLoadFaults(LoadSourceGPR_WithOpSize(Op, Op->Src[0], OpSize::i16Bit, Op->Flags), SegmentReg));
++    }
++
+     Ref Src = LoadSourceGPR_WithOpSize(Op, Op->Src[0], OpSize::i16Bit, Op->Flags);
+ 
+     switch (Op->Dest.Data.GPR.GPR) {
+@@ -1334,22 +1368,16 @@ void OpDispatchBuilder::MOVSegOp(OpcodeArgs, bool ToSeg) {
+       break;
+     case FEXCore::X86State::REG_RBP: // GS
+     case FEXCore::X86State::REG_R13: // GS
++      _StoreContextGPR(OpSize::i16Bit, Src, offsetof(FEXCore::Core::CPUState, gs_idx));
+       if (!Is64BitMode) {
+-        _StoreContextGPR(OpSize::i16Bit, Src, offsetof(FEXCore::Core::CPUState, gs_idx));
+         UpdatePrefixFromSegment(Src, FEXCore::X86Tables::DecodeFlags::FLAG_GS_PREFIX);
+-      } else {
+-        LogMan::Msg::EFmt("We don't support modifying GS selector in 64bit mode!");
+-        DecodeFailure = true;
+       }
+       break;
+     case FEXCore::X86State::REG_RSP: // FS
+     case FEXCore::X86State::REG_R12: // FS
++      _StoreContextGPR(OpSize::i16Bit, Src, offsetof(FEXCore::Core::CPUState, fs_idx));
+       if (!Is64BitMode) {
+-        _StoreContextGPR(OpSize::i16Bit, Src, offsetof(FEXCore::Core::CPUState, fs_idx));
+         UpdatePrefixFromSegment(Src, FEXCore::X86Tables::DecodeFlags::FLAG_FS_PREFIX);
+-      } else {
+-        LogMan::Msg::EFmt("We don't support modifying FS selector in 64bit mode!");
+-        DecodeFailure = true;
+       }
+       break;
+     default: UnimplementedOp(Op); return;
+@@ -1376,19 +1404,11 @@ void OpDispatchBuilder::MOVSegOp(OpcodeArgs, bool ToSeg) {
+       break;
+     case FEXCore::X86State::REG_RBP: // GS
+     case FEXCore::X86State::REG_R13: // GS
+-      if (Is64BitMode) {
+-        Segment = Constant(0);
+-      } else {
+-        Segment = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, gs_idx));
+-      }
++      Segment = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, gs_idx));
+       break;
+     case FEXCore::X86State::REG_RSP: // FS
+     case FEXCore::X86State::REG_R12: // FS
+-      if (Is64BitMode) {
+-        Segment = Constant(0);
+-      } else {
+-        Segment = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, fs_idx));
+-      }
++      Segment = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, fs_idx));
+       break;
+     default: UnimplementedOp(Op); return;
+     }
+@@ -4399,6 +4419,39 @@ void OpDispatchBuilder::UpdatePrefixFromSegment(Ref Segment, uint32_t SegmentReg
+   }
+ }
+ 
++Ref OpDispatchBuilder::SegmentLoadFaults(Ref Selector, uint32_t SegmentReg) {
++  // A selector has the RPL in bits [1:0], the table (GDT or LDT) in bit 2 and the index in bits [15:3].
++  Ref Table = _Bfe(OpSize::i32Bit, 1, 2, Selector);
++  Ref Index = _Bfe(OpSize::i32Bit, 13, 3, Selector);
++  Ref Entries = _LoadContextGPRIndexed(Table, OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, segment_array_entries[0]), 2);
++
++  // Past the end of its table. The null selector, index 0 of the GDT, passes this.
++  Ref Fault = _Select(OpSize::i32Bit, OpSize::i32Bit, CondClass::UGE, Index, Entries, Constant(1), Constant(0));
++
++  return Fault;
++}
++
++void OpDispatchBuilder::RaiseGPIf(OpcodeArgs, Ref Fault) {
++  auto CondJump_ = CondJump(Fault, CondClass::EQ);
++  auto FaultBlock = CreateNewCodeBlockAfter(GetCurrentBlock());
++  SetFalseJumpTarget(CondJump_, FaultBlock);
++  SetCurrentCodeBlock(FaultBlock);
++  StartNewBlock();
++
++  _StoreContextGPR(GetGPROpSize(), GetRelocatedPC(Op, -Op->InstSize), offsetof(FEXCore::Core::CPUState, rip));
++  Break(FEXCore::IR::BreakDefinition {
++    .ErrorRegister = 0,
++    .Signal = Core::FAULT_SIGSEGV,
++    .TrapNumber = X86State::X86_TRAPNO_GP,
++    .si_code = 0x80,
++  });
++
++  auto NextBlock = CreateNewCodeBlockAfter(FaultBlock);
++  SetTrueJumpTarget(CondJump_, NextBlock);
++  SetCurrentCodeBlock(NextBlock);
++  StartNewBlock();
++}
++
+ uint64_t OpDispatchBuilder::CalcAddress(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand, bool IsLoad) {
+   if constexpr (!Context::BLOCK_DEBUGGING) {
+     LOGMAN_MSG_A_FMT("Tried to calculate address without block debugging enabled!");
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index efc6b71a0..c0f41f436 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -2969,6 +2969,11 @@ private:
+   uint32_t SegmentsNeedReadCheck {~0U};
+   void CheckLegacySegmentWrite(Ref NewNode, uint32_t SegmentReg);
+   void CheckLegacySegmentRead(Ref NewNode, uint32_t SegmentReg);
++
++  // Non-zero when loading the selector into the segment register raises #GP.
++  Ref SegmentLoadFaults(Ref Selector, uint32_t SegmentReg);
++  // Raises #GP(0) at this instruction when Fault is non-zero, and continues in a new block otherwise.
++  void RaiseGPIf(FEXCore::X86Tables::DecodedOp Op, Ref Fault);
+ };
+ 
+ constexpr inline void InstallToTable(auto& FinalTable, const auto& LocalTable) {
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+index 60f431fbb..09edee269 100644
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -220,7 +220,11 @@ struct alignas(64) CPUState {
+   uint16_t FCW {0x37F};
+   uint8_t AbridgedFTW {};
+ 
+-  uint8_t _pad2[5];
++  uint8_t _pad2[1];
++
++  // Number of entries of each table in segment_arrays. Loading a selector past the end of its table raises #GP. A
++  // frontend without an LDT sets that count to 0.
++  uint16_t segment_array_entries[2] {32, 32};
+   uint64_t FIP {};
+ 
+   // Debug registers 0-3 are addresses.
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/x64/Thread.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/x64/Thread.cpp
+index c25ff5b94..44ad01afe 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/x64/Thread.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/x64/Thread.cpp
+@@ -206,6 +206,7 @@ uint64_t SyscallHandler::write_ldt(FEXCore::Core::CpuStateFrame* Frame, void* pt
+ 
+   // Give the new LDT to CPUState.
+   Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = new_ldt_entries;
++  Frame->State.segment_array_entries[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = new_ldt_count;
+ 
+   if (old_ldt) {
+     FEXCore::Allocator::munmap(old_ldt, old_ldt_entries * LDT_ENTRY_SIZE);
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 2ddec64e8..4d5e1e725 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1436,6 +1436,8 @@ NTSTATUS ThreadInit() {
+   Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT] = &NewSegments[0];
+   // TODO: LDTs are currently unsupported, mirror them to GDT.
+   Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = &NewSegments[0];
++  // No LDT, so an LDT selector raises #GP.
++  Frame->State.segment_array_entries[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = 0;
+ 
+   Frame->State.cs_idx = FEXCore::Core::CPUState::DEFAULT_USER_CS << 3;
+   Frame->State.cs_cached = FEXCore::Core::CPUState::CalculateGDTBase(GDT);
+diff --git a/Source/Windows/Common/Exception.h b/Source/Windows/Common/Exception.h
+index e12f86a6d..1486570ee 100644
+--- a/Source/Windows/Common/Exception.h
++++ b/Source/Windows/Common/Exception.h
+@@ -58,11 +58,25 @@ static inline const uint8_t* SkipPrefixes(TReg Rip) {
+   return nullptr;
+ }
+ 
+-// Whether the guest instruction at Rip is IRET.
++// Whether the guest instruction at Rip loads a segment register and so raises #GP from the segment checks: IRET, MOV to
++// a segment register or POP of one.
+ template<typename TReg>
+-static inline bool IsIRET(TReg Rip) {
++static inline bool IsSegmentLoad(TReg Rip) {
+   const auto* Code = SkipPrefixes(Rip);
+-  return Code && *Code == 0xcf;
++  if (!Code) {
++    return false;
++  }
++  switch (Code[0]) {
++  case 0xcf: // IRET
++  case 0x8e: // MOV Sreg, r/m16
++    return true;
++  case 0x07: // POP ES
++  case 0x17: // POP SS
++  case 0x1f: // POP DS
++    return sizeof(TReg) == 4;
++  case 0x0f: return Code[1] == 0xa1 || Code[1] == 0xa9; // POP FS, POP GS
++  default: return false;
++  }
+ }
+ 
+ template<typename TReg>
+@@ -124,9 +138,9 @@ static inline EXCEPTION_RECORD HandleGuestException(FEXCore::Core::CpuStateFrame
+           return Dst;
+         default: LogMan::Msg::EFmt("Unknown interrupt: 0x{:X}", Fault.err_code >> 3); break;
+         }
+-      } else if (IsIRET<TReg>(Rip)) {
+-        // As on Windows, a #GP that is not from a privileged instruction, here from the segment checks of IRET, is an
+-        // access violation at an unknown address.
++      } else if (IsSegmentLoad<TReg>(Rip)) {
++        // As on Windows, a #GP that is not from a privileged instruction, here from the segment checks of a segment
++        // register load, is an access violation at an unknown address.
+         Dst.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+         Dst.NumberParameters = 2;
+         Dst.ExceptionInformation[0] = 0;
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 37407f02f..2a4c2ec6a 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -991,6 +991,8 @@ static void InitThreadLocked() {
+   Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT] = &NewSegments[0];
+   // TODO: LDTs are currently unsupported, mirror them to GDT.
+   Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = &NewSegments[0];
++  // No LDT, so an LDT selector raises #GP.
++  Frame->State.segment_array_entries[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = 0;
+ 
+   Frame->State.cs_idx = DefaultWow64CS << 3;
+   Frame->State.cs_cached = FEXCore::Core::CPUState::CalculateGDTBase(GDT);
+diff --git a/unittests/ASM/Primary/Primary_8C.asm b/unittests/ASM/Primary/Primary_8C.asm
+index 8a8e51fb2..63f9066f5 100644
+--- a/unittests/ASM/Primary/Primary_8C.asm
++++ b/unittests/ASM/Primary/Primary_8C.asm
+@@ -1,17 +1,17 @@
+ %ifdef CONFIG
+ {
+   "RegData": {
+-    "RAX": "0x4142",
+-    "RBX": "0x4143",
+-    "RCX": "0x4144"
++    "RAX": "0x2b",
++    "RBX": "0x2c",
++    "RCX": "0x2d"
+   }
+ }
+ %endif
+ ; This relies on some behaviour that isn't guaranteed in 64bit mode
+ 
+-; Technically this can result in an invalid selector which can cause faults
+-; We currently don't do any selector validation to enforce this
+-mov rax, 0x4142
++; A selector past the end of its table raises #GP, so these stay inside the
++; 32-entry GDT and LDT
++mov rax, 0x2b
+ 
+ mov es, ax
+ 
+diff --git a/unittests/ASM/Primary/Primary_8C_2.asm b/unittests/ASM/Primary/Primary_8C_2.asm
+index bf08e17e1..c4fd93334 100644
+--- a/unittests/ASM/Primary/Primary_8C_2.asm
++++ b/unittests/ASM/Primary/Primary_8C_2.asm
+@@ -1,17 +1,17 @@
+ %ifdef CONFIG
+ {
+   "RegData": {
+-    "RAX": "0x4142",
+-    "RBX": "0x4143",
+-    "RCX": "0x4144"
++    "RAX": "0x2b",
++    "RBX": "0x2c",
++    "RCX": "0x2d"
+   }
+ }
+ %endif
+ ; This relies on some behaviour that isn't guaranteed in 64bit mode
+ 
+-; Technically this can result in an invalid selector which can cause faults
+-; We currently don't do any selector validation to enforce this
+-mov rax, 0x4142
++; A selector past the end of its table raises #GP, so these stay inside the
++; 32-entry GDT and LDT
++mov rax, 0x2b
+ 
+ db 0x44 ; REX.R
+ mov es, ax
+diff --git a/unittests/InstructionCountCI/FlagM/Primary_32Bit.json b/unittests/InstructionCountCI/FlagM/Primary_32Bit.json
+index 647f78493..e788daf60 100644
+--- a/unittests/InstructionCountCI/FlagM/Primary_32Bit.json
++++ b/unittests/InstructionCountCI/FlagM/Primary_32Bit.json
+@@ -22,10 +22,32 @@
+       ]
+     },
+     "pop es": {
+-      "ExpectedInstructionCount": 12,
++      "ExpectedInstructionCount": 34,
+       "Comment": "0x07",
+       "ExpectedArm64ASM": [
+-        "ldr w20, [x8], #4",
++        "ldr w20, [x8]",
++        "ubfx w21, w20, #2, #1",
++        "ubfx w20, w20, #3, #13",
++        "add x0, x28, x21, lsl #1",
++        "ldrh w21, [x0, #1204]",
++        "mov w22, #0x1",
++        "mov w23, #0x0",
++        "mrs x12, nzcv",
++        "cmp w20, w21",
++        "csel w20, w22, w23, hs",
++        "msr nzcv, x12",
++        "cbz w20, #+0x28",
++        "mov w20, #0x10000",
++        "str w20, [x28, #24]",
++        "mov w20, #0x0",
++        "mov w0, #0xb01",
++        "movk w0, #0x800d, lsl #16",
++        "str x0, [x28, #1296]",
++        "str x20, [x28, #1304]",
++        "ldr x0, [x28, #2808]",
++        "br x0",
++        "ldr w20, [x8]",
++        "add w8, w8, #0x4 (4)",
+         "strh w20, [x28, #960]",
+         "ubfx w21, w20, #2, #1",
+         "and w20, w20, #0xfff8",
+@@ -92,10 +114,32 @@
+       ]
+     },
+     "pop ds": {
+-      "ExpectedInstructionCount": 12,
++      "ExpectedInstructionCount": 34,
+       "Comment": "0x1f",
+       "ExpectedArm64ASM": [
+-        "ldr w20, [x8], #4",
++        "ldr w20, [x8]",
++        "ubfx w21, w20, #2, #1",
++        "ubfx w20, w20, #3, #13",
++        "add x0, x28, x21, lsl #1",
++        "ldrh w21, [x0, #1204]",
++        "mov w22, #0x1",
++        "mov w23, #0x0",
++        "mrs x12, nzcv",
++        "cmp w20, w21",
++        "csel w20, w22, w23, hs",
++        "msr nzcv, x12",
++        "cbz w20, #+0x28",
++        "mov w20, #0x10000",
++        "str w20, [x28, #24]",
++        "mov w20, #0x0",
++        "mov w0, #0xb01",
++        "movk w0, #0x800d, lsl #16",
++        "str x0, [x28, #1296]",
++        "str x20, [x28, #1304]",
++        "ldr x0, [x28, #2808]",
++        "br x0",
++        "ldr w20, [x8]",
++        "add w8, w8, #0x4 (4)",
+         "strh w20, [x28, #966]",
+         "ubfx w21, w20, #2, #1",
+         "and w20, w20, #0xfff8",
+diff --git a/unittests/InstructionCountCI/Primary.json b/unittests/InstructionCountCI/Primary.json
+index 630eb5048..98f338350 100644
+--- a/unittests/InstructionCountCI/Primary.json
++++ b/unittests/InstructionCountCI/Primary.json
+@@ -2229,45 +2229,47 @@
+       ]
+     },
+     "mov ax, gs": {
+-      "ExpectedInstructionCount": 1,
++      "ExpectedInstructionCount": 2,
+       "Comment": "0x8c",
+       "ExpectedArm64ASM": [
+-        "and x4, x4, #0xffffffffffff0000"
++        "ldrh w20, [x28, #968]",
++        "bfxil x4, x20, #0, #16"
+       ]
+     },
+     "mov eax, gs": {
+       "ExpectedInstructionCount": 1,
+       "Comment": "0x8c",
+       "ExpectedArm64ASM": [
+-        "mov w4, #0x0"
++        "ldrh w4, [x28, #968]"
+       ]
+     },
+     "mov rax, gs": {
+       "ExpectedInstructionCount": 1,
+       "Comment": "0x8c",
+       "ExpectedArm64ASM": [
+-        "mov w4, #0x0"
++        "ldrh w4, [x28, #968]"
+       ]
+     },
+     "mov ax, fs": {
+-      "ExpectedInstructionCount": 1,
++      "ExpectedInstructionCount": 2,
+       "Comment": "0x8c",
+       "ExpectedArm64ASM": [
+-        "and x4, x4, #0xffffffffffff0000"
++        "ldrh w20, [x28, #970]",
++        "bfxil x4, x20, #0, #16"
+       ]
+     },
+     "mov eax, fs": {
+       "ExpectedInstructionCount": 1,
+       "Comment": "0x8c",
+       "ExpectedArm64ASM": [
+-        "mov w4, #0x0"
++        "ldrh w4, [x28, #970]"
+       ]
+     },
+     "mov rax, fs": {
+       "ExpectedInstructionCount": 1,
+       "Comment": "0x8c",
+       "ExpectedArm64ASM": [
+-        "mov w4, #0x0"
++        "ldrh w4, [x28, #970]"
+       ]
+     },
+     "lea ax, [rbx+rcx*1 + 0]": {
+@@ -2519,9 +2521,30 @@
+       "Comment": "0x8e"
+     },
+     "mov es, ax": {
+-      "ExpectedInstructionCount": 12,
++      "ExpectedInstructionCount": 33,
+       "Comment": "0x8e",
+       "ExpectedArm64ASM": [
++        "uxth w20, w4",
++        "ubfx w21, w20, #2, #1",
++        "ubfx w20, w20, #3, #13",
++        "add x0, x28, x21, lsl #1",
++        "ldrh w21, [x0, #1204]",
++        "mov w22, #0x1",
++        "mov w23, #0x0",
++        "mrs x24, nzcv",
++        "cmp w20, w21",
++        "csel w20, w22, w23, hs",
++        "msr nzcv, x24",
++        "cbz w20, #+0x28",
++        "mov w20, #0x10000",
++        "str x20, [x28, #24]",
++        "mov w20, #0x0",
++        "mov w0, #0xb01",
++        "movk w0, #0x800d, lsl #16",
++        "str x0, [x28, #1296]",
++        "str x20, [x28, #1304]",
++        "ldr x0, [x28, #2808]",
++        "br x0",
+         "uxth w20, w4",
+         "strh w20, [x28, #960]",
+         "ubfx w21, w20, #2, #1",
+@@ -2555,9 +2578,30 @@
+       ]
+     },
+     "mov ds, ax": {
+-      "ExpectedInstructionCount": 12,
++      "ExpectedInstructionCount": 33,
+       "Comment": "0x8e",
+       "ExpectedArm64ASM": [
++        "uxth w20, w4",
++        "ubfx w21, w20, #2, #1",
++        "ubfx w20, w20, #3, #13",
++        "add x0, x28, x21, lsl #1",
++        "ldrh w21, [x0, #1204]",
++        "mov w22, #0x1",
++        "mov w23, #0x0",
++        "mrs x24, nzcv",
++        "cmp w20, w21",
++        "csel w20, w22, w23, hs",
++        "msr nzcv, x24",
++        "cbz w20, #+0x28",
++        "mov w20, #0x10000",
++        "str x20, [x28, #24]",
++        "mov w20, #0x0",
++        "mov w0, #0xb01",
++        "movk w0, #0x800d, lsl #16",
++        "str x0, [x28, #1296]",
++        "str x20, [x28, #1304]",
++        "ldr x0, [x28, #2808]",
++        "br x0",
+         "uxth w20, w4",
+         "strh w20, [x28, #966]",
+         "ubfx w21, w20, #2, #1",
+diff --git a/unittests/InstructionCountCI/Primary_32Bit.json b/unittests/InstructionCountCI/Primary_32Bit.json
+index b2d2e846f..a78a3fee1 100644
+--- a/unittests/InstructionCountCI/Primary_32Bit.json
++++ b/unittests/InstructionCountCI/Primary_32Bit.json
+@@ -21,10 +21,32 @@
+       ]
+     },
+     "pop es": {
+-      "ExpectedInstructionCount": 12,
++      "ExpectedInstructionCount": 34,
+       "Comment": "0x07",
+       "ExpectedArm64ASM": [
+-        "ldr w20, [x8], #4",
++        "ldr w20, [x8]",
++        "ubfx w21, w20, #2, #1",
++        "ubfx w20, w20, #3, #13",
++        "add x0, x28, x21, lsl #1",
++        "ldrh w21, [x0, #1204]",
++        "mov w22, #0x1",
++        "mov w23, #0x0",
++        "mrs x12, nzcv",
++        "cmp w20, w21",
++        "csel w20, w22, w23, hs",
++        "msr nzcv, x12",
++        "cbz w20, #+0x28",
++        "mov w20, #0x10000",
++        "str w20, [x28, #24]",
++        "mov w20, #0x0",
++        "mov w0, #0xb01",
++        "movk w0, #0x800d, lsl #16",
++        "str x0, [x28, #1296]",
++        "str x20, [x28, #1304]",
++        "ldr x0, [x28, #2808]",
++        "br x0",
++        "ldr w20, [x8]",
++        "add w8, w8, #0x4 (4)",
+         "strh w20, [x28, #960]",
+         "ubfx w21, w20, #2, #1",
+         "and w20, w20, #0xfff8",
+@@ -91,10 +113,32 @@
+       ]
+     },
+     "pop ds": {
+-      "ExpectedInstructionCount": 12,
++      "ExpectedInstructionCount": 34,
+       "Comment": "0x1f",
+       "ExpectedArm64ASM": [
+-        "ldr w20, [x8], #4",
++        "ldr w20, [x8]",
++        "ubfx w21, w20, #2, #1",
++        "ubfx w20, w20, #3, #13",
++        "add x0, x28, x21, lsl #1",
++        "ldrh w21, [x0, #1204]",
++        "mov w22, #0x1",
++        "mov w23, #0x0",
++        "mrs x12, nzcv",
++        "cmp w20, w21",
++        "csel w20, w22, w23, hs",
++        "msr nzcv, x12",
++        "cbz w20, #+0x28",
++        "mov w20, #0x10000",
++        "str w20, [x28, #24]",
++        "mov w20, #0x0",
++        "mov w0, #0xb01",
++        "movk w0, #0x800d, lsl #16",
++        "str x0, [x28, #1296]",
++        "str x20, [x28, #1304]",
++        "ldr x0, [x28, #2808]",
++        "br x0",
++        "ldr w20, [x8]",
++        "add w8, w8, #0x4 (4)",
+         "strh w20, [x28, #966]",
+         "ubfx w21, w20, #2, #1",
+         "and w20, w20, #0xfff8",
+diff --git a/unittests/InstructionCountCI/Secondary.json b/unittests/InstructionCountCI/Secondary.json
+index a05c50bc5..a622af8b2 100644
+--- a/unittests/InstructionCountCI/Secondary.json
++++ b/unittests/InstructionCountCI/Secondary.json
+@@ -1443,26 +1443,38 @@
+       "ExpectedInstructionCount": 2,
+       "Comment": "0x0f 0xa0",
+       "ExpectedArm64ASM": [
+-        "ldr x20, [x28, #1000]",
++        "ldrh w20, [x28, #970]",
+         "str x20, [x8, #-8]!"
+       ]
+     },
+     "pop fs": {
+-      "ExpectedInstructionCount": 12,
++      "ExpectedInstructionCount": 24,
+       "Comment": "0x0f 0xa1",
+       "ExpectedArm64ASM": [
+-        "ldr x20, [x8], #8",
+-        "strh w20, [x28, #970]",
++        "ldr x20, [x8]",
+         "ubfx w21, w20, #2, #1",
+-        "and w20, w20, #0xfff8",
+-        "add x0, x28, x21, lsl #3",
+-        "ldr x21, [x0, #1184]",
+-        "ldr x20, [x21, w20, uxtw]",
+-        "lsr x21, x20, #32",
+-        "and w22, w21, #0xff000000",
+-        "orr w20, w22, w20, lsr #16",
+-        "bfi w20, w21, #16, #8",
+-        "str w20, [x28, #1000]"
++        "ubfx w20, w20, #3, #13",
++        "add x0, x28, x21, lsl #1",
++        "ldrh w21, [x0, #1204]",
++        "mov w22, #0x1",
++        "mov w23, #0x0",
++        "mrs x24, nzcv",
++        "cmp w20, w21",
++        "csel w20, w22, w23, hs",
++        "msr nzcv, x24",
++        "cbz w20, #+0x28",
++        "mov w20, #0x10000",
++        "str x20, [x28, #24]",
++        "mov w20, #0x0",
++        "mov w0, #0xb01",
++        "movk w0, #0x800d, lsl #16",
++        "str x0, [x28, #1296]",
++        "str x20, [x28, #1304]",
++        "ldr x0, [x28, #2808]",
++        "br x0",
++        "ldr x20, [x8]",
++        "add x8, x8, #0x8 (8)",
++        "strh w20, [x28, #970]"
+       ]
+     },
+     "bt ax, bx": {
+@@ -1846,26 +1858,38 @@
+       "ExpectedInstructionCount": 2,
+       "Comment": "0x0f 0xa8",
+       "ExpectedArm64ASM": [
+-        "ldr x20, [x28, #992]",
++        "ldrh w20, [x28, #968]",
+         "str x20, [x8, #-8]!"
+       ]
+     },
+     "pop gs": {
+-      "ExpectedInstructionCount": 12,
++      "ExpectedInstructionCount": 24,
+       "Comment": "0x0f 0xa9",
+       "ExpectedArm64ASM": [
+-        "ldr x20, [x8], #8",
+-        "strh w20, [x28, #968]",
++        "ldr x20, [x8]",
+         "ubfx w21, w20, #2, #1",
+-        "and w20, w20, #0xfff8",
+-        "add x0, x28, x21, lsl #3",
+-        "ldr x21, [x0, #1184]",
+-        "ldr x20, [x21, w20, uxtw]",
+-        "lsr x21, x20, #32",
+-        "and w22, w21, #0xff000000",
+-        "orr w20, w22, w20, lsr #16",
+-        "bfi w20, w21, #16, #8",
+-        "str w20, [x28, #992]"
++        "ubfx w20, w20, #3, #13",
++        "add x0, x28, x21, lsl #1",
++        "ldrh w21, [x0, #1204]",
++        "mov w22, #0x1",
++        "mov w23, #0x0",
++        "mrs x24, nzcv",
++        "cmp w20, w21",
++        "csel w20, w22, w23, hs",
++        "msr nzcv, x24",
++        "cbz w20, #+0x28",
++        "mov w20, #0x10000",
++        "str x20, [x28, #24]",
++        "mov w20, #0x0",
++        "mov w0, #0xb01",
++        "movk w0, #0x800d, lsl #16",
++        "str x0, [x28, #1296]",
++        "str x20, [x28, #1304]",
++        "ldr x0, [x28, #2808]",
++        "br x0",
++        "ldr x20, [x8]",
++        "add x8, x8, #0x8 (8)",
++        "strh w20, [x28, #968]"
+       ]
+     },
+     "bts ax, bx": {
+diff --git a/unittests/InstructionCountCI/Secondary_32Bit.json b/unittests/InstructionCountCI/Secondary_32Bit.json
+index 31663a236..25090eb1e 100644
+--- a/unittests/InstructionCountCI/Secondary_32Bit.json
++++ b/unittests/InstructionCountCI/Secondary_32Bit.json
+@@ -19,10 +19,32 @@
+       ]
+     },
+     "pop fs": {
+-      "ExpectedInstructionCount": 12,
++      "ExpectedInstructionCount": 34,
+       "Comment": "0x0f 0xa1",
+       "ExpectedArm64ASM": [
+-        "ldr w20, [x8], #4",
++        "ldr w20, [x8]",
++        "ubfx w21, w20, #2, #1",
++        "ubfx w20, w20, #3, #13",
++        "add x0, x28, x21, lsl #1",
++        "ldrh w21, [x0, #1204]",
++        "mov w22, #0x1",
++        "mov w23, #0x0",
++        "mrs x12, nzcv",
++        "cmp w20, w21",
++        "csel w20, w22, w23, hs",
++        "msr nzcv, x12",
++        "cbz w20, #+0x28",
++        "mov w20, #0x10000",
++        "str w20, [x28, #24]",
++        "mov w20, #0x0",
++        "mov w0, #0xb01",
++        "movk w0, #0x800d, lsl #16",
++        "str x0, [x28, #1296]",
++        "str x20, [x28, #1304]",
++        "ldr x0, [x28, #2808]",
++        "br x0",
++        "ldr w20, [x8]",
++        "add w8, w8, #0x4 (4)",
+         "strh w20, [x28, #970]",
+         "ubfx w21, w20, #2, #1",
+         "and w20, w20, #0xfff8",
+@@ -45,10 +67,32 @@
+       ]
+     },
+     "pop gs": {
+-      "ExpectedInstructionCount": 12,
++      "ExpectedInstructionCount": 34,
+       "Comment": "0x0f 0xa9",
+       "ExpectedArm64ASM": [
+-        "ldr w20, [x8], #4",
++        "ldr w20, [x8]",
++        "ubfx w21, w20, #2, #1",
++        "ubfx w20, w20, #3, #13",
++        "add x0, x28, x21, lsl #1",
++        "ldrh w21, [x0, #1204]",
++        "mov w22, #0x1",
++        "mov w23, #0x0",
++        "mrs x12, nzcv",
++        "cmp w20, w21",
++        "csel w20, w22, w23, hs",
++        "msr nzcv, x12",
++        "cbz w20, #+0x28",
++        "mov w20, #0x10000",
++        "str w20, [x28, #24]",
++        "mov w20, #0x0",
++        "mov w0, #0xb01",
++        "movk w0, #0x800d, lsl #16",
++        "str x0, [x28, #1296]",
++        "str x20, [x28, #1304]",
++        "ldr x0, [x28, #2808]",
++        "br x0",
++        "ldr w20, [x8]",
++        "add w8, w8, #0x4 (4)",
+         "strh w20, [x28, #968]",
+         "ubfx w21, w20, #2, #1",
+         "and w20, w20, #0xfff8",

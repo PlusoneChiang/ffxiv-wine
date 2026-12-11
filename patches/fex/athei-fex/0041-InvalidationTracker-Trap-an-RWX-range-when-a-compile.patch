@@ -1,0 +1,69 @@
+From 3fdef641f2dd904c69d70299b11c4cd2e7aee777 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Sun, 15 Nov 2026 00:13:59 +0400
+Subject: [PATCH 41/62] InvalidationTracker: Trap an RWX range when a compile
+ tracks it
+
+The decoder adds the page of the longest instruction it could find to a
+block's code pages, so a block at the end of a page counts the next page
+without reading it. When that page was outside the intervals, the
+lookup cache registered it and MarkGuestExecutableRange trapped
+nothing. Once the page became writable code without a notification, a
+guard used up by a data read for one, TrackExecutableMapping added it
+to the RWX intervals in the next compile that read it. That compile
+found the page registered already and didn't trap it, and the
+registration outlives the block that made it. Writes to the page then
+took no fault and the code compiled from it ran on.
+
+TrackExecutableMapping now traps a writable range it adds, under the
+lock it holds already. The guest takes one handled fault for each page
+of the range it writes afterwards.
+---
+ Source/Windows/Common/InvalidationTracker.cpp | 12 +++++++++++-
+ Source/Windows/Common/InvalidationTracker.h   |  2 ++
+ 2 files changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 606e4ae34..d4e1bc7fb 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -467,6 +467,12 @@ bool InvalidationTracker::TrackExecutableMapping(uint64_t Address) {
+ 
+   const auto Base = reinterpret_cast<uint64_t>(Info.BaseAddress);
+   AddExecutableInterval({Base, Base + Info.RegionSize}, Info.Protect);
++  // A block on the page before a page of the range counts that page among its code pages, as the decoder adds the page of
++  // the longest instruction it could find, and outside the intervals that trapped nothing. The lookup cache only traps a
++  // page when it first holds code, so the range is trapped now.
++  if (ProtIsWritable(Info.Protect)) {
++    ProtectRWXIntervalsLocked(Base, Info.RegionSize, false);
++  }
+   return true;
+ }
+ 
+@@ -647,8 +653,12 @@ void InvalidationTracker::InvalidateIntervalInternalLocked(uint64_t Address, uin
+ }
+ 
+ bool InvalidationTracker::ProtectRWXIntervalsInternal(uint64_t Address, uint64_t Size, bool ForWriteLocked) {
+-  const auto End = Address + Size;
+   std::shared_lock Lock(IntervalsLock);
++  return ProtectRWXIntervalsLocked(Address, Size, ForWriteLocked);
++}
++
++bool InvalidationTracker::ProtectRWXIntervalsLocked(uint64_t Address, uint64_t Size, bool ForWriteLocked) {
++  const auto End = Address + Size;
+ 
+   if (SMCDetectionDisabled) {
+     return false;
+diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
+index 5c565124e..452ad0c80 100644
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -106,6 +106,8 @@ private:
+   // NOTE: If ForWriteLocked is true then this assumes CodeInvalidationMutex is locked by the caller,
+   // and any code in the range will be invalidated before protection as RWX, otherwise protects as RX if false.
+   bool ProtectRWXIntervalsInternal(uint64_t Address, uint64_t Size, bool ForWriteLocked);
++  // The same with IntervalsLock held
++  bool ProtectRWXIntervalsLocked(uint64_t Address, uint64_t Size, bool ForWriteLocked);
+ 
+   // Returns the correct protection for trapping (removing write) or untrapping (restoring write) an RWX interval.
+   // For DEP-promoted regions (originally non-exec), uses PAGE_READONLY/PAGE_READWRITE instead of PAGE_EXECUTE_READ/PAGE_EXECUTE_READWRITE.

@@ -1,0 +1,111 @@
+From 7b046879d084eddaaf8fb6739ae82dd3993a2bb5 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Sat, 31 Oct 2026 23:28:56 +0800
+Subject: [PATCH 25/62] FEXCore: Use the x87 compare's flags in the FNSTSW that
+ follows it
+
+The compare has just stored C0, C2 and C3 from registers and cleared C1,
+and FNSTSW loads all four bytes again. It takes the values from the
+registers instead. The bytes are still written.
+---
+ .../Source/Interface/Core/OpcodeDispatcher.h   | 18 +++++++++++++++++-
+ .../Interface/Core/OpcodeDispatcher/X87.cpp    | 13 ++++++++++++-
+ .../Interface/Core/OpcodeDispatcher/X87F64.cpp |  4 ++--
+ 3 files changed, 31 insertions(+), 4 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index a8767aa8e..4a823344b 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -167,6 +167,9 @@ public:
+ 
+     // Need to clear any named constants that were cached.
+     ClearCachedNamedConstants();
++
++    // SSA values don't cross blocks.
++    X87CompareNextPC = X87NoPC;
+   }
+ 
+   IRPair<IROp_Jump> Jump() {
+@@ -1457,6 +1460,14 @@ private:
+   X86Tables::DecodedOp FollowingInsts {};
+   size_t FollowingCount {};
+ 
++  // The C flags that the x87 compare before the instruction at this PC wrote to the context.
++  // Valid in the IR block of the compare, so a new block clears the PC. No guest PC is ~0, address 0 can hold code.
++  static constexpr uint64_t X87NoPC = ~0ULL;
++  uint64_t X87CompareNextPC {X87NoPC};
++  Ref X87CompareC0 {};
++  Ref X87CompareC2 {};
++  Ref X87CompareC3 {};
++
+   struct JumpTargetInfo {
+     Ref BlockEntry;
+     bool HaveEmitted;
+@@ -2426,7 +2437,7 @@ private:
+ 
+   // Set x87 comparison flags based on the result set by Arm FCMP. Clobbers
+   // NZCV on flagm2 platforms.
+-  void ConvertNZCVToX87() {
++  void ConvertNZCVToX87(X86Tables::DecodedOp Op) {
+     LOGMAN_THROW_A_FMT(NZCVDirty && CachedNZCV, "NZCV must be saved");
+ 
+     Ref V = _NZCVSelect01(CondForNZCVBit(FEXCore::X86State::RFLAG_OF_RAW_LOC, false));
+@@ -2449,6 +2460,11 @@ private:
+     SetRFLAG<FEXCore::X86State::X87FLAG_C1_LOC>(Constant(0));
+     SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(V);
+     SetRFLAG<FEXCore::X86State::X87FLAG_C3_LOC>(Z);
++
++    X87CompareNextPC = Op->PC + Op->InstSize;
++    X87CompareC0 = C;
++    X87CompareC2 = V;
++    X87CompareC3 = Z;
+   }
+ 
+   // Helper to store a variable shift and calculate its flags for a variable
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
+index 4b29efe71..123f1b18a 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
+@@ -841,7 +841,18 @@ bool OpDispatchBuilder::X87StateUnseenUntilBlockEnd() const {
+ // or fldenv.
+ void OpDispatchBuilder::X87FNSTSW(OpcodeArgs, bool DestRAX) {
+   Ref TopValue = DestRAX && X87StateUnseenUntilBlockEnd() ? _ReadStackTop() : _SyncStackToSlow();
+-  Ref StatusWord = ReconstructFSW_Helper(TopValue);
++  Ref StatusWord {};
++  if (Op->PC == X87CompareNextPC) {
++    // The compare in front of this has the C flags in registers, and has cleared C1.
++    StatusWord = _Lshl(OpSize::i64Bit, TopValue, Constant(11));
++    StatusWord = _Orlshl(OpSize::i64Bit, StatusWord, X87CompareC0, 8);
++    StatusWord = _Orlshl(OpSize::i64Bit, StatusWord, X87CompareC2, 10);
++    StatusWord = _Orlshl(OpSize::i64Bit, StatusWord, X87CompareC3, 14);
++    StatusWord = _Or(OpSize::i64Bit, StatusWord, GetRFLAG(FEXCore::X86State::X87FLAG_IE_LOC));
++  } else {
++    StatusWord = ReconstructFSW_Helper(TopValue);
++  }
++
+   if (DestRAX) {
+     StoreGPRRegister(X86State::REG_RAX, StatusWord, OpSize::i16Bit);
+   } else {
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp
+index ea43fc37f..3f6daf7c5 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp
+@@ -358,7 +358,7 @@ void OpDispatchBuilder::FTSTF64(OpcodeArgs) {
+ 
+   // Now we do our comparison.
+   _F80StackTest(0);
+-  ConvertNZCVToX87();
++  ConvertNZCVToX87(Op);
+   StoreX87FIP(Op);
+ }
+ 
+@@ -393,7 +393,7 @@ void OpDispatchBuilder::FCOMIF64(OpcodeArgs, IR::OpSize Width, bool Integer, OpD
+     SaveNZCV();
+ 
+     _F80CmpValue(b);
+-    ConvertNZCVToX87();
++    ConvertNZCVToX87(Op);
+   } else {
+     HandleNZCVWrite();
+     _F80CmpValue(b);

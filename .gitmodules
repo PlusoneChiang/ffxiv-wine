@@ -1,0 +1,10 @@
+[submodule "winecx"]
+	path = winecx
+	url = https://github.com/marzent/winecx.git
+	branch = ff-wine-11.17
+[submodule "winehq"]
+	path = winehq
+	url = https://gitlab.winehq.org/wine/wine.git
+[submodule "fex"]
+	path = fex
+	url = https://github.com/FEX-Emu/FEX.git

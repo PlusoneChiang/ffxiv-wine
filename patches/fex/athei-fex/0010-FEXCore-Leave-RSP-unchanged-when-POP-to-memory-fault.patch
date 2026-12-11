@@ -1,0 +1,148 @@
+From 398e3b39090043ce566fb5b52e9955203a5e62e8 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Fri, 23 Oct 2026 10:41:47 +0800
+Subject: [PATCH 10/62] FEXCore: Leave RSP unchanged when POP to memory faults
+
+POP with a memory destination used the post-incrementing Pop, which
+writes the new stack pointer to RSP's host register before the store to
+the destination. When that store faults, the context the guest's
+exception handler sees already has RSP advanced, while on x86 a faulting
+POP leaves RSP unchanged. Wine's ntdll exception test skips a faulting
+"pop [rax]" and returns with the following ret, which then returns
+through the wrong stack slot.
+
+Load from RSP, store to the destination and only then write the new RSP.
+An address based on RSP is still computed with the incremented RSP, by
+adding the operand size to the displacement, so that the new RSP is not
+computed ahead of the store where register allocation could place it in
+RSP's register.
+
+A register destination keeps the post-incrementing Pop, since the write
+to a register cannot fault.
+---
+ .../Interface/Core/OpcodeDispatcher.cpp       | 32 ++++++++++++++-
+ unittests/ASM/Primary/Primary_8F.asm          | 39 +++++++++++++++++++
+ unittests/InstructionCountCI/Primary.json     | 14 ++++---
+ 3 files changed, 77 insertions(+), 8 deletions(-)
+ create mode 100644 unittests/ASM/Primary/Primary_8F.asm
+
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 356fc3bb1..05a575144 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -401,8 +401,36 @@ void OpDispatchBuilder::PUSHSegmentOp(OpcodeArgs, uint32_t SegmentReg) {
+ }
+ 
+ void OpDispatchBuilder::POPOp(OpcodeArgs) {
+-  Ref Value = Pop(OpSizeFromSrc(Op));
+-  StoreResultGPR(Op, Value);
++  const auto Size = OpSizeFromSrc(Op);
++
++  if (Op->Dest.IsGPR()) {
++    Ref Value = Pop(Size);
++    StoreResultGPR(Op, Value);
++    return;
++  }
++
++  // With a memory destination the store can fault, and RSP must still hold
++  // its old value when it does. The post-incrementing Pop would update RSP
++  // before the store, so load, store and only then write the new RSP.
++  const auto GPRSize = GetGPROpSize();
++  const auto SizeInt = IR::OpSizeToSize(Size);
++
++  Ref OldSP = LoadGPRRegister(X86State::REG_RSP);
++  Ref Value = _LoadMemGPR(Size, OldSP, Size);
++
++  // An address based on RSP is computed with the incremented RSP. Fold the
++  // increment into the displacement rather than computing the new RSP ahead
++  // of the store, where register allocation could write it to RSP early.
++  AddressMode A = DecodeAddress(Op, Op->Dest, MemoryAccessType::DEFAULT, false /* IsLoad */);
++  const auto& Dest = Op->Dest;
++  const bool RSPBase = ((Dest.IsGPRIndirect() || Dest.IsGPRIndirectRelocation()) && Dest.Data.GPRIndirect.GPR == X86State::REG_RSP) ||
++                       ((Dest.IsSIB() || Dest.IsSIBRelocation()) && Dest.Data.SIB.Base == X86State::REG_RSP);
++  if (RSPBase) {
++    A.Offset += SizeInt;
++  }
++  _StoreMemGPRAutoTSO(Size, A, Value, Size);
++
++  StoreGPRRegister(X86State::REG_RSP, Add(GPRSize, OldSP, SizeInt));
+ }
+ 
+ void OpDispatchBuilder::POPAOp(OpcodeArgs) {
+diff --git a/unittests/ASM/Primary/Primary_8F.asm b/unittests/ASM/Primary/Primary_8F.asm
+new file mode 100644
+index 000000000..234872b80
+--- /dev/null
++++ b/unittests/ASM/Primary/Primary_8F.asm
+@@ -0,0 +1,39 @@
++%ifdef CONFIG
++{
++  "RegData": {
++    "RAX": "0x4142434445464748",
++    "RBX": "0x4142434445464748",
++    "RCX": "0x6162636467686768",
++    "RDX": "0xe0000068",
++    "RSI": "0xe000007a"
++  }
++}
++%endif
++
++; POP with a memory destination computes an address based on RSP with the
++; incremented RSP.
++
++mov rsp, 0xe0000080
++
++mov rax, 0x6162636465666768
++push rax
++mov rax, 0x5152535455565758
++push rax
++mov rax, 0x4142434445464748
++push rax
++mov rdx, rsp
++
++; Loads from 0xe0000068, stores to 0xe0000070.
++pop qword [rsp]
++mov rax, [rsp]
++
++; Loads from 0xe0000070, stores to 0xe0000080.
++pop qword [rsp + 8]
++mov rbx, [rsp + 8]
++
++; Loads the low word from 0xe0000078, stores it to 0xe000007a.
++pop word [rsp]
++mov rcx, [rsp - 2]
++mov rsi, rsp
++
++hlt
+diff --git a/unittests/InstructionCountCI/Primary.json b/unittests/InstructionCountCI/Primary.json
+index 4fb7bb0e9..630eb5048 100644
+--- a/unittests/InstructionCountCI/Primary.json
++++ b/unittests/InstructionCountCI/Primary.json
+@@ -2583,19 +2583,21 @@
+       "Comment": "0x8e"
+     },
+     "pop word [rax]": {
+-      "ExpectedInstructionCount": 2,
++      "ExpectedInstructionCount": 3,
+       "Comment": "0x8f",
+       "ExpectedArm64ASM": [
+-        "ldrh w20, [x8], #2",
+-        "strh w20, [x4]"
++        "ldrh w20, [x8]",
++        "strh w20, [x4]",
++        "add x8, x8, #0x2 (2)"
+       ]
+     },
+     "pop qword [rax]": {
+-      "ExpectedInstructionCount": 2,
++      "ExpectedInstructionCount": 3,
+       "Comment": "0x8f",
+       "ExpectedArm64ASM": [
+-        "ldr x20, [x8], #8",
+-        "str x20, [x4]"
++        "ldr x20, [x8]",
++        "str x20, [x4]",
++        "add x8, x8, #0x8 (8)"
+       ]
+     },
+     "xchg ax, bx": {

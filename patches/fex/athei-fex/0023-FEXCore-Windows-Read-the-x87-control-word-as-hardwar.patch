@@ -1,0 +1,687 @@
+From 276dd9ceefd51358df7f2f30d09f078254b2a5c7 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Sat, 31 Oct 2026 19:48:31 +0800
+Subject: [PATCH 23/62] FEXCore, Windows: Read the x87 control word as hardware
+ does
+
+Hardware reads bit 6 of the control word as one and bits 7, 13, 14 and
+15 as zero, whatever was loaded. FEX gave back the word as loaded. In
+World of Warcraft 3.3.5a a DLL's CRT loads 0x23f, the CRT in the
+executable then fails its FNSTCW & 0x7f == 0x7f test and takes the x87
+path of floor, with two FPCR changes per call.
+
+- CPUState keeps the word as loaded, so FLDCW, FLDENV, FRSTOR, FXRSTOR
+  and XRSTOR are unchanged.
+- FNSTCW, FNSTENV, FNSAVE, FXSAVE and XSAVE apply the mask, as do the
+  WOW64 and ARM64EC contexts and Linux signal frames.
+- The JIT, softfloat and FPCR code read only the rounding and precision
+  fields, which the mask keeps.
+---
+ .../Source/Interface/Core/OpcodeDispatcher.h  |  1 +
+ .../Core/OpcodeDispatcher/Vector.cpp          |  5 +-
+ .../Interface/Core/OpcodeDispatcher/X87.cpp   | 19 +++--
+ FEXCore/include/FEXCore/Core/CoreState.h      |  1 +
+ FEXCore/include/FEXCore/Utils/FPState.h       | 10 +++
+ .../SignalDelegator/GuestFramesManagement.cpp |  6 +-
+ Source/Windows/ARM64EC/Module.cpp             |  2 +-
+ Source/Windows/WOW64/Module.cpp               |  2 +-
+ unittests/ASM/X87/FCW_Reserved.asm            | 76 ++++++++++++++++++
+ unittests/ASM/X87_F64/FCW_Reserved_F64.asm    | 77 +++++++++++++++++++
+ .../FlagM/SecondaryGroup.json                 | 19 +++--
+ unittests/InstructionCountCI/FlagM/x87.json   | 15 +++-
+ .../InstructionCountCI/FlagM/x87_f64.json     | 15 +++-
+ .../InstructionCountCI/SecondaryGroup.json    | 12 ++-
+ unittests/InstructionCountCI/x87.json         | 15 +++-
+ unittests/InstructionCountCI/x87_f64.json     | 15 +++-
+ 16 files changed, 251 insertions(+), 39 deletions(-)
+ create mode 100644 unittests/ASM/X87/FCW_Reserved.asm
+ create mode 100644 unittests/ASM/X87_F64/FCW_Reserved_F64.asm
+
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index 36f44f330..ceff55c6c 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -723,6 +723,7 @@ public:
+   void VZEROOp(OpcodeArgs);
+ 
+   // X87 Ops
++  Ref ReconstructFCW_Helper();
+   Ref ReconstructFSW_Helper(Ref T = nullptr);
+   // Returns new x87 stack top from FSW.
+   Ref ReconstructX87StateFromFSW_Helper(Ref FSW);
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
+index 41276165f..b8c4f1049 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
+@@ -3073,10 +3073,7 @@ void OpDispatchBuilder::SaveX87State(OpcodeArgs, Ref MemBase) {
+     //   16 | FDP[31:0] | FDS         | <R> | MXCSR     | MXCSR_MASK|
+   }
+ 
+-  {
+-    auto FCW = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, FCW));
+-    _StoreMemGPR(OpSize::i16Bit, MemBase, FCW, OpSize::i16Bit);
+-  }
++  { _StoreMemGPR(OpSize::i16Bit, MemBase, ReconstructFCW_Helper(), OpSize::i16Bit); }
+ 
+   { _StoreMemGPR(OpSize::i16Bit, ReconstructFSW_Helper(), MemBase, Constant(2), OpSize::i16Bit, MemOffsetType::SXTX, 1); }
+ 
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
+index f3dc2ccbf..1d90b6d03 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
+@@ -399,10 +399,7 @@ void OpDispatchBuilder::X87FNSTENV(OpcodeArgs) {
+   Ref Mem = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.LoadData = false});
+   Mem = AppendSegmentOffset(Mem, Op->Flags);
+ 
+-  {
+-    auto FCW = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, FCW));
+-    _StoreMemGPR(Size, Mem, FCW, Size);
+-  }
++  { _StoreMemGPR(Size, Mem, ReconstructFCW_Helper(), Size); }
+ 
+   { _StoreMemGPR(Size, ReconstructFSW_Helper(), Mem, Constant(IR::OpSizeToSize(Size) * 1), Size, MemOffsetType::SXTX, 1); }
+ 
+@@ -498,10 +495,7 @@ void OpDispatchBuilder::X87FNSAVE(OpcodeArgs) {
+   const auto Size = OpSizeFromDst(Op);
+   Ref Mem = MakeSegmentAddress(Op, Op->Dest);
+   Ref Top = GetX87Top();
+-  {
+-    auto FCW = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, FCW));
+-    _StoreMemGPR(Size, Mem, FCW, Size);
+-  }
++  { _StoreMemGPR(Size, Mem, ReconstructFCW_Helper(), Size); }
+ 
+   { _StoreMemGPR(Size, ReconstructFSW_Helper(), Mem, Constant(IR::OpSizeToSize(Size) * 1), Size, MemOffsetType::SXTX, 1); }
+ 
+@@ -628,10 +622,15 @@ void OpDispatchBuilder::X87FRSTOR(OpcodeArgs) {
+   X87ControlWordChanged();
+ }
+ 
++// The control word as the guest reads it, see FPState::ReconstructFCW.
++Ref OpDispatchBuilder::ReconstructFCW_Helper() {
++  Ref FCW = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, FCW));
++  return _Or(OpSize::i32Bit, _And(OpSize::i32Bit, FCW, Constant(FPState::FCWReadMask)), Constant(FPState::FCWReadSet));
++}
++
+ // Load / Store Control Word
+ void OpDispatchBuilder::X87FSTCW(OpcodeArgs) {
+-  auto FCW = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, FCW));
+-  StoreResultGPR(Op, FCW);
++  StoreResultGPR(Op, ReconstructFCW_Helper());
+ }
+ 
+ void OpDispatchBuilder::X87FLDCW(OpcodeArgs) {
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+index 09edee269..f939be459 100644
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -217,6 +217,7 @@ struct alignas(64) CPUState {
+     }
+   }
+ 
++  // As loaded. Anything the guest can see goes through FPState::ReconstructFCW.
+   uint16_t FCW {0x37F};
+   uint8_t AbridgedFTW {};
+ 
+diff --git a/FEXCore/include/FEXCore/Utils/FPState.h b/FEXCore/include/FEXCore/Utils/FPState.h
+index 824f3c55d..afda0ef19 100644
+--- a/FEXCore/include/FEXCore/Utils/FPState.h
++++ b/FEXCore/include/FEXCore/Utils/FPState.h
+@@ -6,6 +6,16 @@
+ namespace FEXCore::FPState {
+ enum class X87Tag : uint8_t { Valid = 0b00, Zero = 0b01, Special = 0b10, Empty = 0b11 };
+ 
++// x87 hardware reads bit 6 of the control word as one and bits 7, 13, 14 and 15 as zero, whatever was loaded.
++// CPUState::FCW keeps the word as loaded, so that loading it costs nothing, and only its readers apply these.
++static constexpr uint16_t FCWReadMask = 0x1f3f;
++static constexpr uint16_t FCWReadSet = 0x0040;
++
++// The control word as the guest reads it.
++static inline uint16_t ReconstructFCW(uint16_t FCW) {
++  return (FCW & FCWReadMask) | FCWReadSet;
++}
++
+ static inline X87Tag GetX87Tag(uint64_t (&Reg)[2], bool Valid) {
+   if (!Valid) {
+     return X87Tag::Empty;
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
+index fa6260954..4ce25a720 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
+@@ -486,7 +486,7 @@ uint64_t SignalDelegator::SetupFrame_x64(FEXCore::Core::InternalThreadState* Thr
+   fpstate->mxcsr_mask = 0xFFC0;
+ 
+   // FCW store default
+-  fpstate->fcw = Frame->State.FCW;
++  fpstate->fcw = FEXCore::FPState::ReconstructFCW(Frame->State.FCW);
+   fpstate->ftw = Frame->State.AbridgedFTW;
+ 
+   // Reconstruct FSW
+@@ -611,7 +611,7 @@ uint64_t SignalDelegator::SetupFrame_ia32(FEXCore::Core::InternalThreadState* Th
+   fpstate->mxcsr = Frame->State.mxcsr;
+ 
+   // FCW store default
+-  fpstate->fcw = Frame->State.FCW;
++  fpstate->fcw = FEXCore::FPState::ReconstructFCW(Frame->State.FCW);
+   // Reconstruct FSW
+   fpstate->fsw = (Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] << 11) | (Frame->State.flags[FEXCore::X86State::X87FLAG_C0_LOC] << 8) |
+                  (Frame->State.flags[FEXCore::X86State::X87FLAG_C1_LOC] << 9) | (Frame->State.flags[FEXCore::X86State::X87FLAG_C2_LOC] << 10) |
+@@ -748,7 +748,7 @@ uint64_t SignalDelegator::SetupRTFrame_ia32(FEXCore::Core::InternalThreadState*
+   fpstate->mxcsr = Frame->State.mxcsr;
+ 
+   // FCW store default
+-  fpstate->fcw = Frame->State.FCW;
++  fpstate->fcw = FEXCore::FPState::ReconstructFCW(Frame->State.FCW);
+   // Reconstruct FSW
+   fpstate->fsw = (Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] << 11) | (Frame->State.flags[FEXCore::X86State::X87FLAG_C0_LOC] << 8) |
+                  (Frame->State.flags[FEXCore::X86State::X87FLAG_C1_LOC] << 9) | (Frame->State.flags[FEXCore::X86State::X87FLAG_C2_LOC] << 10) |
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 7953af6c0..441e42192 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1264,7 +1264,7 @@ NTSTATUS ResetToConsistentState(EXCEPTION_RECORD* Exception, CONTEXT* GuestConte
+   // control, status and tag words, so give them the thread's own.
+   if ((GuestContext->ContextFlags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) {
+     const auto& State = CPUArea.ThreadState()->CurrentFrame->State;
+-    GuestContext->FltSave.ControlWord = State.FCW;
++    GuestContext->FltSave.ControlWord = FEXCore::FPState::ReconstructFCW(State.FCW);
+     GuestContext->FltSave.StatusWord = Exception::GetX87StatusWord(State);
+     GuestContext->FltSave.TagWord = State.AbridgedFTW;
+   }
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 5bb328423..37ecb7276 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -603,7 +603,7 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
+   CTX->ReconstructXMMRegisters(Thread, reinterpret_cast<__uint128_t*>(XSave->XmmRegisters), Ymm);
+   memcpy(XSave->FloatRegisters, State.mm, sizeof(State.mm));
+ 
+-  XSave->ControlWord = State.FCW;
++  XSave->ControlWord = FEXCore::FPState::ReconstructFCW(State.FCW);
+   XSave->MxCsr = State.mxcsr;
+   XSave->StatusWord = (State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] << 11) | (State.flags[FEXCore::X86State::X87FLAG_C0_LOC] << 8) |
+                       (State.flags[FEXCore::X86State::X87FLAG_C1_LOC] << 9) | (State.flags[FEXCore::X86State::X87FLAG_C2_LOC] << 10) |
+diff --git a/unittests/ASM/X87/FCW_Reserved.asm b/unittests/ASM/X87/FCW_Reserved.asm
+new file mode 100644
+index 000000000..7def15163
+--- /dev/null
++++ b/unittests/ASM/X87/FCW_Reserved.asm
+@@ -0,0 +1,76 @@
++%ifdef CONFIG
++{
++  "RegData": {
++    "RAX": "0x27f",
++    "RBX": "0x27f",
++    "RCX": "0x27f",
++    "RDX": "0x1f7f",
++    "RSI": "0x1f7f",
++    "RDI": "0x1f7f",
++    "R8":  "0x40",
++    "R9":  "0x40",
++    "R10": "0x40",
++    "R11": "0x67f",
++    "R12": "0x67f",
++    "R13": "0x67f"
++  }
++}
++%endif
++
++; x87 hardware reads bit 6 of the control word as one and bits 7, 13, 14 and 15
++; as zero, whatever was loaded.
++; X87_F64/FCW_Reserved_F64.asm runs the same code in reduced precision.
++
++; FNSTENV goes last: it sets the exception masks after storing the word.
++; Only the low 16 bits of its first field are the control word.
++%macro read_cw 3
++  fnstcw [rel cw]
++  movzx %1, word [rel cw]
++  fxsave [rel area]
++  movzx %2, word [rel area]
++  fnstenv [rel env]
++  movzx %3, word [rel env]
++%endmacro
++
++fninit
++
++fldcw [rel word_23f]
++read_cw rax, rbx, rcx
++
++fldcw [rel word_ffff]
++read_cw rdx, rsi, rdi
++
++fldcw [rel word_0000]
++read_cw r8, r9, r10
++
++; The same through an FXRSTOR image with the reserved bits inverted.
++fninit
++fxsave [rel image]
++mov word [rel image], 0xe6bf
++fxrstor [rel image]
++read_cw r11, r12, r13
++
++fninit
++hlt
++
++align 8
++word_23f:
++dw 0x23f
++word_ffff:
++dw 0xffff
++word_0000:
++dw 0x0000
++cw:
++dw 0
++
++align 8
++env:
++times 28 db 0
++
++align 16
++area:
++times 512 db 0
++
++align 16
++image:
++times 512 db 0
+diff --git a/unittests/ASM/X87_F64/FCW_Reserved_F64.asm b/unittests/ASM/X87_F64/FCW_Reserved_F64.asm
+new file mode 100644
+index 000000000..b9ef1f08f
+--- /dev/null
++++ b/unittests/ASM/X87_F64/FCW_Reserved_F64.asm
+@@ -0,0 +1,77 @@
++%ifdef CONFIG
++{
++  "RegData": {
++    "RAX": "0x27f",
++    "RBX": "0x27f",
++    "RCX": "0x27f",
++    "RDX": "0x1f7f",
++    "RSI": "0x1f7f",
++    "RDI": "0x1f7f",
++    "R8":  "0x40",
++    "R9":  "0x40",
++    "R10": "0x40",
++    "R11": "0x67f",
++    "R12": "0x67f",
++    "R13": "0x67f"
++  },
++  "Env": { "FEX_X87REDUCEDPRECISION" : "1" }
++}
++%endif
++
++; x87 hardware reads bit 6 of the control word as one and bits 7, 13, 14 and 15
++; as zero, whatever was loaded.
++; X87/FCW_Reserved.asm runs the same code in full precision.
++
++; FNSTENV goes last: it sets the exception masks after storing the word.
++; Only the low 16 bits of its first field are the control word.
++%macro read_cw 3
++  fnstcw [rel cw]
++  movzx %1, word [rel cw]
++  fxsave [rel area]
++  movzx %2, word [rel area]
++  fnstenv [rel env]
++  movzx %3, word [rel env]
++%endmacro
++
++fninit
++
++fldcw [rel word_23f]
++read_cw rax, rbx, rcx
++
++fldcw [rel word_ffff]
++read_cw rdx, rsi, rdi
++
++fldcw [rel word_0000]
++read_cw r8, r9, r10
++
++; The same through an FXRSTOR image with the reserved bits inverted.
++fninit
++fxsave [rel image]
++mov word [rel image], 0xe6bf
++fxrstor [rel image]
++read_cw r11, r12, r13
++
++fninit
++hlt
++
++align 8
++word_23f:
++dw 0x23f
++word_ffff:
++dw 0xffff
++word_0000:
++dw 0x0000
++cw:
++dw 0
++
++align 8
++env:
++times 28 db 0
++
++align 16
++area:
++times 512 db 0
++
++align 16
++image:
++times 512 db 0
+diff --git a/unittests/InstructionCountCI/FlagM/SecondaryGroup.json b/unittests/InstructionCountCI/FlagM/SecondaryGroup.json
+index f18e5cca6..233623fc2 100644
+--- a/unittests/InstructionCountCI/FlagM/SecondaryGroup.json
++++ b/unittests/InstructionCountCI/FlagM/SecondaryGroup.json
+@@ -1276,10 +1276,13 @@
+       ]
+     },
+     "fxsave [rax]": {
+-      "ExpectedInstructionCount": 70,
++      "ExpectedInstructionCount": 73,
+       "Comment": "GROUP15 0x0F 0xAE /0",
+       "ExpectedArm64ASM": [
+         "ldrh w20, [x28, #1200]",
++        "mov w21, #0x1f3f",
++        "and w20, w20, w21",
++        "orr w20, w20, #0x40",
+         "strh w20, [x4]",
+         "ldrb w20, [x28, #1051]",
+         "lsl x20, x20, #11",
+@@ -1530,13 +1533,16 @@
+       ]
+     },
+     "xsave [rax]": {
+-      "ExpectedInstructionCount": 100,
++      "ExpectedInstructionCount": 103,
+       "Comment": "GROUP15 0x0F 0xAE /4",
+       "ExpectedArm64ASM": [
+         "ubfx x20, x4, #0, #1",
+         "cbnz x20, #+0x8",
+-        "b #+0xec",
++        "b #+0xf8",
+         "ldrh w20, [x28, #1200]",
++        "mov w21, #0x1f3f",
++        "and w20, w20, w21",
++        "orr w20, w20, #0x40",
+         "strh w20, [x4]",
+         "ldrb w20, [x28, #1051]",
+         "lsl x20, x20, #11",
+@@ -1636,13 +1642,16 @@
+       ]
+     },
+     "xsaveopt [rax]": {
+-      "ExpectedInstructionCount": 100,
++      "ExpectedInstructionCount": 103,
+       "Comment": "GROUP15 0x0F 0xAE /6",
+       "ExpectedArm64ASM": [
+         "ubfx x20, x4, #0, #1",
+         "cbnz x20, #+0x8",
+-        "b #+0xec",
++        "b #+0xf8",
+         "ldrh w20, [x28, #1200]",
++        "mov w21, #0x1f3f",
++        "and w20, w20, w21",
++        "orr w20, w20, #0x40",
+         "strh w20, [x4]",
+         "ldrb w20, [x28, #1051]",
+         "lsl x20, x20, #11",
+diff --git a/unittests/InstructionCountCI/FlagM/x87.json b/unittests/InstructionCountCI/FlagM/x87.json
+index 89591a2a0..4dd26153e 100644
+--- a/unittests/InstructionCountCI/FlagM/x87.json
++++ b/unittests/InstructionCountCI/FlagM/x87.json
+@@ -2129,12 +2129,15 @@
+       ]
+     },
+     "fnstenv [rax]": {
+-      "ExpectedInstructionCount": 30,
++      "ExpectedInstructionCount": 33,
+       "Comment": [
+         "0xd9 !11b /6"
+       ],
+       "ExpectedArm64ASM": [
+         "ldrh w20, [x28, #1200]",
++        "mov w21, #0x1f3f",
++        "and w20, w20, w21",
++        "orr w20, w20, #0x40",
+         "str w20, [x4]",
+         "ldrb w20, [x28, #1051]",
+         "lsl x20, x20, #11",
+@@ -2167,12 +2170,15 @@
+       ]
+     },
+     "fnstcw [rax]": {
+-      "ExpectedInstructionCount": 2,
++      "ExpectedInstructionCount": 5,
+       "Comment": [
+         "0xd9 !11b /7"
+       ],
+       "ExpectedArm64ASM": [
+         "ldrh w20, [x28, #1200]",
++        "mov w21, #0x1f3f",
++        "and w20, w20, w21",
++        "orr w20, w20, #0x40",
+         "strh w20, [x4]"
+       ]
+     },
+@@ -7099,13 +7105,16 @@
+       ]
+     },
+     "fnsave [rax]": {
+-      "ExpectedInstructionCount": 81,
++      "ExpectedInstructionCount": 84,
+       "Comment": [
+         "0xdd !11b /6"
+       ],
+       "ExpectedArm64ASM": [
+         "ldrb w20, [x28, #1051]",
+         "ldrh w21, [x28, #1200]",
++        "mov w22, #0x1f3f",
++        "and w21, w21, w22",
++        "orr w21, w21, #0x40",
+         "str w21, [x4]",
+         "ldrb w21, [x28, #1051]",
+         "lsl x21, x21, #11",
+diff --git a/unittests/InstructionCountCI/FlagM/x87_f64.json b/unittests/InstructionCountCI/FlagM/x87_f64.json
+index 46cd996fa..a63d786ac 100644
+--- a/unittests/InstructionCountCI/FlagM/x87_f64.json
++++ b/unittests/InstructionCountCI/FlagM/x87_f64.json
+@@ -1752,12 +1752,15 @@
+       ]
+     },
+     "fnstenv [rax]": {
+-      "ExpectedInstructionCount": 30,
++      "ExpectedInstructionCount": 33,
+       "Comment": [
+         "0xd9 !11b /6"
+       ],
+       "ExpectedArm64ASM": [
+         "ldrh w20, [x28, #1200]",
++        "mov w21, #0x1f3f",
++        "and w20, w20, w21",
++        "orr w20, w20, #0x40",
+         "str w20, [x4]",
+         "ldrb w20, [x28, #1051]",
+         "lsl x20, x20, #11",
+@@ -1790,12 +1793,15 @@
+       ]
+     },
+     "fnstcw [rax]": {
+-      "ExpectedInstructionCount": 2,
++      "ExpectedInstructionCount": 5,
+       "Comment": [
+         "0xd9 !11b /7"
+       ],
+       "ExpectedArm64ASM": [
+         "ldrh w20, [x28, #1200]",
++        "mov w21, #0x1f3f",
++        "and w20, w20, w21",
++        "orr w20, w20, #0x40",
+         "strh w20, [x4]"
+       ]
+     },
+@@ -6238,13 +6244,16 @@
+       ]
+     },
+     "fnsave [rax]": {
+-      "ExpectedInstructionCount": 143,
++      "ExpectedInstructionCount": 146,
+       "Comment": [
+         "0xdd !11b /6"
+       ],
+       "ExpectedArm64ASM": [
+         "ldrb w20, [x28, #1051]",
+         "ldrh w21, [x28, #1200]",
++        "mov w22, #0x1f3f",
++        "and w21, w21, w22",
++        "orr w21, w21, #0x40",
+         "str w21, [x4]",
+         "ldrb w21, [x28, #1051]",
+         "lsl x21, x21, #11",
+diff --git a/unittests/InstructionCountCI/SecondaryGroup.json b/unittests/InstructionCountCI/SecondaryGroup.json
+index b0d0250c6..721788ef3 100644
+--- a/unittests/InstructionCountCI/SecondaryGroup.json
++++ b/unittests/InstructionCountCI/SecondaryGroup.json
+@@ -1557,10 +1557,13 @@
+       ]
+     },
+     "fxsave [rax]": {
+-      "ExpectedInstructionCount": 70,
++      "ExpectedInstructionCount": 73,
+       "Comment": "GROUP15 0x0F 0xAE /0",
+       "ExpectedArm64ASM": [
+         "ldrh w20, [x28, #1200]",
++        "mov w21, #0x1f3f",
++        "and w20, w20, w21",
++        "orr w20, w20, #0x40",
+         "strh w20, [x4]",
+         "ldrb w20, [x28, #1051]",
+         "lsl x20, x20, #11",
+@@ -1811,13 +1814,16 @@
+       ]
+     },
+     "xsave [rax]": {
+-      "ExpectedInstructionCount": 100,
++      "ExpectedInstructionCount": 103,
+       "Comment": "GROUP15 0x0F 0xAE /4",
+       "ExpectedArm64ASM": [
+         "ubfx x20, x4, #0, #1",
+         "cbnz x20, #+0x8",
+-        "b #+0xec",
++        "b #+0xf8",
+         "ldrh w20, [x28, #1200]",
++        "mov w21, #0x1f3f",
++        "and w20, w20, w21",
++        "orr w20, w20, #0x40",
+         "strh w20, [x4]",
+         "ldrb w20, [x28, #1051]",
+         "lsl x20, x20, #11",
+diff --git a/unittests/InstructionCountCI/x87.json b/unittests/InstructionCountCI/x87.json
+index 99bc5c9f8..2b47e771a 100644
+--- a/unittests/InstructionCountCI/x87.json
++++ b/unittests/InstructionCountCI/x87.json
+@@ -2128,12 +2128,15 @@
+       ]
+     },
+     "fnstenv [rax]": {
+-      "ExpectedInstructionCount": 30,
++      "ExpectedInstructionCount": 33,
+       "Comment": [
+         "0xd9 !11b /6"
+       ],
+       "ExpectedArm64ASM": [
+         "ldrh w20, [x28, #1200]",
++        "mov w21, #0x1f3f",
++        "and w20, w20, w21",
++        "orr w20, w20, #0x40",
+         "str w20, [x4]",
+         "ldrb w20, [x28, #1051]",
+         "lsl x20, x20, #11",
+@@ -2166,12 +2169,15 @@
+       ]
+     },
+     "fnstcw [rax]": {
+-      "ExpectedInstructionCount": 2,
++      "ExpectedInstructionCount": 5,
+       "Comment": [
+         "0xd9 !11b /7"
+       ],
+       "ExpectedArm64ASM": [
+         "ldrh w20, [x28, #1200]",
++        "mov w21, #0x1f3f",
++        "and w20, w20, w21",
++        "orr w20, w20, #0x40",
+         "strh w20, [x4]"
+       ]
+     },
+@@ -7130,13 +7136,16 @@
+       ]
+     },
+     "fnsave [rax]": {
+-      "ExpectedInstructionCount": 81,
++      "ExpectedInstructionCount": 84,
+       "Comment": [
+         "0xdd !11b /6"
+       ],
+       "ExpectedArm64ASM": [
+         "ldrb w20, [x28, #1051]",
+         "ldrh w21, [x28, #1200]",
++        "mov w22, #0x1f3f",
++        "and w21, w21, w22",
++        "orr w21, w21, #0x40",
+         "str w21, [x4]",
+         "ldrb w21, [x28, #1051]",
+         "lsl x21, x21, #11",
+diff --git a/unittests/InstructionCountCI/x87_f64.json b/unittests/InstructionCountCI/x87_f64.json
+index 4d0237830..960bc5dff 100644
+--- a/unittests/InstructionCountCI/x87_f64.json
++++ b/unittests/InstructionCountCI/x87_f64.json
+@@ -1769,12 +1769,15 @@
+       ]
+     },
+     "fnstenv [rax]": {
+-      "ExpectedInstructionCount": 30,
++      "ExpectedInstructionCount": 33,
+       "Comment": [
+         "0xd9 !11b /6"
+       ],
+       "ExpectedArm64ASM": [
+         "ldrh w20, [x28, #1200]",
++        "mov w21, #0x1f3f",
++        "and w20, w20, w21",
++        "orr w20, w20, #0x40",
+         "str w20, [x4]",
+         "ldrb w20, [x28, #1051]",
+         "lsl x20, x20, #11",
+@@ -1807,12 +1810,15 @@
+       ]
+     },
+     "fnstcw [rax]": {
+-      "ExpectedInstructionCount": 2,
++      "ExpectedInstructionCount": 5,
+       "Comment": [
+         "0xd9 !11b /7"
+       ],
+       "ExpectedArm64ASM": [
+         "ldrh w20, [x28, #1200]",
++        "mov w21, #0x1f3f",
++        "and w20, w20, w21",
++        "orr w20, w20, #0x40",
+         "strh w20, [x4]"
+       ]
+     },
+@@ -6277,13 +6283,16 @@
+       ]
+     },
+     "fnsave [rax]": {
+-      "ExpectedInstructionCount": 143,
++      "ExpectedInstructionCount": 146,
+       "Comment": [
+         "0xdd !11b /6"
+       ],
+       "ExpectedArm64ASM": [
+         "ldrb w20, [x28, #1051]",
+         "ldrh w21, [x28, #1200]",
++        "mov w22, #0x1f3f",
++        "and w21, w21, w22",
++        "orr w21, w21, #0x40",
+         "str w21, [x4]",
+         "ldrb w21, [x28, #1051]",
+         "lsl x21, x21, #11",

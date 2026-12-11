@@ -1,0 +1,79 @@
+From 43e879f1a2045b33aaad93680a8a87edbef33883 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Sat, 5 Dec 2026 02:01:20 -0500
+Subject: [PATCH 59/62] WOW64: Resume at the dispatcher loop top on its entry
+ sp
+
+A suspend, an inline self-modifying code store and a code validation
+fault that runs again resume the faulting block at the top of the
+dispatcher loop. They kept the block's sp, which the block's entry
+lowered by its spill slots, and the loop top does not set sp, so each of
+them left the block's spill area on the 64-bit stack until the next
+BTCpuSimulate. A thread that stores into its own code page in a loop
+grew its stack by that much per store.
+
+They now also set sp to the sp the dispatcher entered the loop with
+(ReturningStackLocation), as SynchronousExceptionHandler does on WOW64
+and ARM64EC does with the emulator stack base. It is set after the
+thread state was reconstructed, which reads the spill slots.
+---
+ Source/Windows/WOW64/Module.cpp | 25 +++++++++++++++----------
+ 1 file changed, 15 insertions(+), 10 deletions(-)
+
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 6c7686b29..c4043bab3 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -729,6 +729,16 @@ void UnlockJITContext() {
+   }
+ }
+ 
++// Makes the faulting context resume at the top of the dispatcher loop, reloading SRA from thread state, with
++// ENTRY_FILL_SRA_SINGLE_INST_REG set to SingleInst. The loop top does not set sp, and a block's entry lowers it by the
++// block's spill slots, so the context also gets back the sp the dispatcher entered the loop with. The thread state must
++// have been reconstructed from the context first: that reads the spill slots.
++static void ResumeAtLoopTop(CONTEXT* Context, bool SingleInst) {
++  Context->Pc = SignalDelegator->GetConfig().AbsoluteLoopTopAddressFillSRA;
++  Context->Sp = GetTLS().ThreadState()->CurrentFrame->ReturningStackLocation;
++  Context->X1 = SingleInst; // ENTRY_FILL_SRA_SINGLE_INST_REG
++}
++
+ bool HandleSuspendInterrupt(CONTEXT* Context) {
+   static constexpr uint32_t SuspendTrapMagic {0xD4395FC0}; // brk #0xCAFE
+   if (*reinterpret_cast<uint32_t*>(Context->Pc) != SuspendTrapMagic) {
+@@ -749,10 +759,8 @@ bool HandleSuspendInterrupt(CONTEXT* Context) {
+   // a context the suspender set may have changed.
+   Context->Fpcr = static_cast<uint32_t>((Context->Fpcr & ~FPCRRoundingBits) | (ReadFPCR() & FPCRRoundingBits));
+ 
+-  // Adjust context to return to the dispatcher, reloading SRA from thread state
+-  const auto& Config = SignalDelegator->GetConfig();
+-  Context->Pc = Config.AbsoluteLoopTopAddressFillSRA;
+-  Context->X1 = 0; // Set ENTRY_FILL_SRA_SINGLE_INST_REG
++  // Adjust context to return to the dispatcher
++  ResumeAtLoopTop(Context, false);
+   return true;
+ }
+ } // namespace Context
+@@ -1417,10 +1425,8 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+         LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", Context->Pc,
+                           Thread->CurrentFrame->State.rip, FaultAddress);
+ 
+-        // Adjust context to return to the dispatcher, reloading SRA from thread state
+-        const auto& Config = SignalDelegator->GetConfig();
+-        Context->Pc = Config.AbsoluteLoopTopAddressFillSRA;
+-        Context->X1 = 1; // Set ENTRY_FILL_SRA_SINGLE_INST_REG to force a single step
++        // Adjust context to return to the dispatcher, forcing a single step
++        Context::ResumeAtLoopTop(Context, true);
+       } else {
+         LogMan::Msg::DFmt("Handled self-modifying code: pc: {:X} fault: {:X}", Context->Pc, FaultAddress);
+       }
+@@ -1459,8 +1465,7 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+   FEX::Windows::ApplyCodeValidationFault(*CTX, Thread, GuestException, Context->Pc, WowContext->Eip);
+   if (Exception::RaiseException(Thread, &GuestException, WowContext, Thread->CurrentFrame->SynchronousFaultData)) {
+     // The thread state is in the frame, so this only has to get back into the dispatcher, as for a suspend
+-    Context->Pc = SignalDelegator->GetConfig().AbsoluteLoopTopAddressFillSRA;
+-    Context->X1 = 0; // Clear ENTRY_FILL_SRA_SINGLE_INST_REG
++    Context::ResumeAtLoopTop(Context, false);
+     return true;
+   }
+   return false;

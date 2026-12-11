@@ -1,0 +1,37 @@
+From 96f4c8a82229043ab894547e360908b67a2c5f85 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Sun, 8 Nov 2026 19:34:51 +0800
+Subject: [PATCH 37/62] JIT: Set DR6.BS for a trap flag single step
+
+The debug exception that EFLAGS.TF raises after an instruction left DR6
+alone. Since the hardware breakpoint support the WOW64 frontend reports
+DR6 from the thread state, so the guest's handlers saw BS clear for a
+single step. Wine's i386 ntdll exception test of single stepping over a
+hardware breakpoint (bpx_handler) checks it. The ARM64EC frontend does
+not report DR6 to the guest yet, as upstream's debug register mapping is
+disabled there, so the x86_64 test is not affected yet.
+
+The TF check now sets BS and clears B0 to B3 before it raises the
+exception, as the breakpoint check sets the B bit of the breakpoint that
+hit and clears BS.
+---
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index bc746a516..3f012956b 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -753,6 +753,12 @@ void Arm64JITCore::EmitTFCheck() {
+   and_(ARMEmitter::Size::i32Bit, TMP1, TMP1, ~(1 << 1));
+   strb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
+ 
++  // A single step sets BS in DR6. B0 to B3 report the hardware breakpoints that hit, see BreakpointOp, and none did.
++  ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.Dr6));
++  and_(ARMEmitter::Size::i64Bit, TMP1, TMP1, ~0xFULL);
++  orr(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1ULL << 14);
++  str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.Dr6));
++
+   Core::CpuStateFrame::SynchronousFaultDataStruct State = {
+     .FaultToTopAndGeneratedException = 1,
+     .Signal = Core::FAULT_SIGTRAP,

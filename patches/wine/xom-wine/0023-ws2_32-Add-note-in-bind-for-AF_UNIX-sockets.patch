@@ -1,0 +1,23 @@
+From 624faf0420f2a22b64c804b4e2770370208047c1 Mon Sep 17 00:00:00 2001
+From: Ralf Habacker <ralf.habacker@freenet.de>
+Date: Wed, 28 May 2025 01:12:26 +0200
+Subject: [PATCH 23/28] ws2_32: Add note in bind() for AF_UNIX sockets
+
+(cherry picked from commit 9b2510722b737f90f6f855b1c47c7fb7ebbce192)
+---
+ dlls/ws2_32/socket.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/dlls/ws2_32/socket.c b/dlls/ws2_32/socket.c
+index 9f52c670b16..35f4a6dbb07 100644
+--- a/dlls/ws2_32/socket.c
++++ b/dlls/ws2_32/socket.c
+@@ -1342,6 +1342,8 @@ int WINAPI bind( SOCKET s, const struct sockaddr *addr, int len )
+ 
+     if (addr->sa_family == AF_UNIX && *addr->sa_data)
+     {
++        /* The corresponding unix path is appended to a buffer with
++         * the structure sockaddr_un and can have a length of <= PATH_MAX */
+         struct sockaddr_un sun = { 0 };
+         WCHAR *sun_pathW;
+         memcpy(&sun, addr, len);

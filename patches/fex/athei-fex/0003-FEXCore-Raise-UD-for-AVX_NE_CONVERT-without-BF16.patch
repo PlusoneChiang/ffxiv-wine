@@ -1,0 +1,144 @@
+From 4161da48d39f5737c221cf1b5d101fa086e52243 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Wed, 25 Nov 2026 03:22:10 -0500
+Subject: [PATCH 03/62] FEXCore: Raise #UD for AVX_NE_CONVERT without BF16
+
+CPUID only reports AVX_NE_CONVERT when the host has BF16, but the
+decoder accepted its instructions on any host. Without BF16,
+VCVTNEPS2BF16 reached the VBFCVTN IR op, which assertion builds reject
+with "Need BF16 for VBFCVTN" and release builds emit as BFCVTN anyway,
+an instruction such a host does not have.
+
+Raise #UD for VCVTNEPS2BF16, VCVTNEEBF162PS, VCVTNEOBF162PS,
+VBCSTNEBF162PS, VCVTNEEPH2PS, VCVTNEOPH2PS and VBCSTNESH2PS when the
+host has no BF16, as an x86 CPU without AVX_NE_CONVERT does and as FEX
+already does for SHA and AES without the host feature. The ASM tests of
+these instructions already require AVX_NE_CONVERT, which the test
+runner ties to BF16.
+---
+ .../Core/OpcodeDispatcher/AVX_128.cpp         | 22 +++++++++++++++++++
+ .../Core/OpcodeDispatcher/Vector.cpp          | 22 +++++++++++++++++++
+ 2 files changed, 44 insertions(+)
+
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/AVX_128.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/AVX_128.cpp
+index d140a9ac3..9fb4bdce7 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/AVX_128.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/AVX_128.cpp
+@@ -2368,6 +2368,10 @@ void OpDispatchBuilder::AVX128_VCVTPS2PH(OpcodeArgs) {
+ }
+ 
+ void OpDispatchBuilder::AVX128_VBCSTNEBF162PS(OpcodeArgs) {
++  if (!CTX->HostFeatures.SupportsBF16) {
++    UnimplementedOp(Op);
++    return;
++  }
+   const auto DstSize = GetDstSize(Op);
+   const auto Is128Bit = DstSize == Core::CPUState::XMM_SSE_REG_SIZE;
+ 
+@@ -2390,6 +2394,11 @@ void OpDispatchBuilder::AVX128_VBCSTNEBF162PS(OpcodeArgs) {
+ }
+ 
+ void OpDispatchBuilder::AVX128_VBCSTNESH2PS(OpcodeArgs) {
++  // Part of AVX_NE_CONVERT, which CPUID only reports with BF16.
++  if (!CTX->HostFeatures.SupportsBF16) {
++    UnimplementedOp(Op);
++    return;
++  }
+   const auto DstSize = GetDstSize(Op);
+   const auto Is128Bit = DstSize == Core::CPUState::XMM_SSE_REG_SIZE;
+ 
+@@ -2411,6 +2420,10 @@ void OpDispatchBuilder::AVX128_VBCSTNESH2PS(OpcodeArgs) {
+ }
+ 
+ void OpDispatchBuilder::AVX128_VCVTNEEBF162PS(OpcodeArgs, bool Even) {
++  if (!CTX->HostFeatures.SupportsBF16) {
++    UnimplementedOp(Op);
++    return;
++  }
+   const auto DstSize = GetDstSize(Op);
+   const auto Is128Bit = DstSize == Core::CPUState::XMM_SSE_REG_SIZE;
+ 
+@@ -2442,6 +2455,11 @@ void OpDispatchBuilder::AVX128_VCVTNEEBF162PS(OpcodeArgs, bool Even) {
+ }
+ 
+ void OpDispatchBuilder::AVX128_VCVTNEEPH2PS(OpcodeArgs, bool Even) {
++  // Part of AVX_NE_CONVERT, which CPUID only reports with BF16.
++  if (!CTX->HostFeatures.SupportsBF16) {
++    UnimplementedOp(Op);
++    return;
++  }
+   const auto DstSize = GetDstSize(Op);
+   const auto Is128Bit = DstSize == Core::CPUState::XMM_SSE_REG_SIZE;
+ 
+@@ -2470,6 +2488,10 @@ void OpDispatchBuilder::AVX128_VCVTNEEPH2PS(OpcodeArgs, bool Even) {
+ }
+ 
+ void OpDispatchBuilder::AVX128_VCVTNEPS2BF16(OpcodeArgs) {
++  if (!CTX->HostFeatures.SupportsBF16) {
++    UnimplementedOp(Op);
++    return;
++  }
+   const auto SrcSize = OpSizeFromSrc(Op);
+   const auto Is128BitSrc = SrcSize == OpSize::i128Bit;
+   auto Src = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128BitSrc);
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
+index b51933d34..21f3fb9b2 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
+@@ -6279,6 +6279,10 @@ void OpDispatchBuilder::Insertq(OpcodeArgs) {
+ }
+ 
+ void OpDispatchBuilder::AVXVBCSTNEBF162PS(OpcodeArgs) {
++  if (!CTX->HostFeatures.SupportsBF16) {
++    UnimplementedOp(Op);
++    return;
++  }
+   const auto DstSize = OpSizeFromDst(Op);
+ 
+   auto Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
+@@ -6292,6 +6296,11 @@ void OpDispatchBuilder::AVXVBCSTNEBF162PS(OpcodeArgs) {
+ }
+ 
+ void OpDispatchBuilder::AVXVBCSTNESH2PS(OpcodeArgs) {
++  // Part of AVX_NE_CONVERT, which CPUID only reports with BF16.
++  if (!CTX->HostFeatures.SupportsBF16) {
++    UnimplementedOp(Op);
++    return;
++  }
+   const auto DstSize = OpSizeFromDst(Op);
+ 
+   auto Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
+@@ -6304,6 +6313,11 @@ void OpDispatchBuilder::AVXVBCSTNESH2PS(OpcodeArgs) {
+ }
+ 
+ void OpDispatchBuilder::AVXVCVTNEEPH2PS(OpcodeArgs, bool Even) {
++  // Part of AVX_NE_CONVERT, which CPUID only reports with BF16.
++  if (!CTX->HostFeatures.SupportsBF16) {
++    UnimplementedOp(Op);
++    return;
++  }
+   const auto DstSize = OpSizeFromDst(Op);
+ 
+   auto Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
+@@ -6320,6 +6334,10 @@ void OpDispatchBuilder::AVXVCVTNEEPH2PS(OpcodeArgs, bool Even) {
+ }
+ 
+ void OpDispatchBuilder::AVXVCVTNEEBF162PS(OpcodeArgs, bool Even) {
++  if (!CTX->HostFeatures.SupportsBF16) {
++    UnimplementedOp(Op);
++    return;
++  }
+   const auto DstSize = OpSizeFromDst(Op);
+   auto Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
+ 
+@@ -6339,6 +6357,10 @@ void OpDispatchBuilder::AVXVCVTNEEBF162PS(OpcodeArgs, bool Even) {
+ }
+ 
+ void OpDispatchBuilder::AVXVCVTNEPS2BF16(OpcodeArgs) {
++  if (!CTX->HostFeatures.SupportsBF16) {
++    UnimplementedOp(Op);
++    return;
++  }
+   const auto DstSize = OpSizeFromDst(Op);
+   const auto Is128Bit = DstSize == OpSize::i128Bit;
+ 

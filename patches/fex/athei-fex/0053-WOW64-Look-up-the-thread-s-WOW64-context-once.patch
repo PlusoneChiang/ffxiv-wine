@@ -1,0 +1,96 @@
+From 90a450e1ffa9062fe6e93de93c714ae64415e767 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Tue, 1 Dec 2026 20:47:17 -0500
+Subject: [PATCH 53/62] WOW64: Look up the thread's WOW64 context once
+
+Since Wine 11.23, RtlWow64GetCpuAreaInfo calls
+RtlGetExtendedContextLength, which computes the extended context length
+and traces on the seh channel on each call. The front end got the
+context through RtlWow64GetCurrentCpuArea in LoadStateFromWowContext and
+FlushThreadStateContext, so every 32-bit system call paid for two such
+lookups, and WINEDEBUG=+seh wrote two lines per system call.
+
+Wine places the CPU area at the top of the thread's 64-bit stack when
+it creates the thread and never moves it, so look the context up once
+in FrontendThreadData and reuse it.
+---
+ Source/Windows/WOW64/Module.cpp | 22 ++++++++++++----------
+ 1 file changed, 12 insertions(+), 10 deletions(-)
+
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 263c65f9d..797167bb8 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -111,14 +111,11 @@ struct TLS {
+   }
+ };
+ 
+-WOW64_CONTEXT* GetWow64Context() {
+-  WOW64_CONTEXT* WowContext;
+-  RtlWow64GetCurrentCpuArea(nullptr, reinterpret_cast<void**>(&WowContext), nullptr);
+-  return WowContext;
+-}
+-
+ struct FrontendThreadData {
+   EXCEPTION_RECORD TmpRecord {};
++  // The context in the thread's WOW64 CPU area, looked up once: Wine places the area at the top of the thread's 64-bit
++  // stack when it creates the thread and never moves it, and the lookup is too slow for every syscall.
++  WOW64_CONTEXT* WowContext {};
+   bool InLockedRWXRead {};
+   // Set while the thread processes the cross-process work, see ProcessCrossProcessWork
+   bool InCrossProcessWork {};
+@@ -144,6 +141,7 @@ struct FrontendThreadData {
+   // Takes over from the CPU area that BTCpuThreadInit set up for the thread: its syscall callback state, and a suspend
+   // that Wine requested through its doorbell. The doorbell is read again once Wine sees only the new area.
+   FrontendThreadData(const TLS& TLS) {
++    RtlWow64GetCurrentCpuArea(nullptr, reinterpret_cast<void**>(&WowContext), nullptr);
+     CpuArea.SuspendDoorbell = reinterpret_cast<ULONG*>(&TLS.ThreadState()->CurrentFrame->SuspendDoorbell);
+     const auto* InitCpuArea = TLS.CpuArea();
+     if (InitCpuArea) {
+@@ -273,6 +271,10 @@ FrontendThreadData* GetCurrentFrontendThreadData() {
+   return Thread ? GetFrontendThreadData(Thread) : nullptr;
+ }
+ 
++WOW64_CONTEXT* GetWow64Context(FEXCore::Core::InternalThreadState* Thread) {
++  return GetFrontendThreadData(Thread)->WowContext;
++}
++
+ // Wine suspends a thread in a syscall callback cooperatively, as one in the JIT, and any other thread at once. Wine runs
+ // the ARM64EC notification hooks in a syscall callback, but wow64 calls the WOW64 ones outside of one. A thread suspended
+ // at once in such a hook can hold a FEX lock, such as the code invalidation mutex, that a thread in the JIT needs before
+@@ -475,7 +477,7 @@ static void RestoreGuestFPCR(FEXCore::Core::InternalThreadState* Thread) {
+ 
+ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
+   auto& State = Thread->CurrentFrame->State;
+-  WOW64_CONTEXT* Context = GetWow64Context();
++  WOW64_CONTEXT* Context = GetWow64Context(Thread);
+ 
+   // General register state
+ 
+@@ -656,7 +658,7 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
+ }
+ 
+ void FlushThreadStateContext() {
+-  StoreWowContextFromState(GetWow64Context());
++  StoreWowContextFromState(GetWow64Context(GetTLS().ThreadState()));
+ }
+ 
+ void ReconstructThreadState(CONTEXT* Context) {
+@@ -687,7 +689,7 @@ WOW64_CONTEXT* ReconstructWowContext(CONTEXT* Context) {
+     ReconstructThreadState(Context);
+   }
+ 
+-  WOW64_CONTEXT* WowContext = GetWow64Context();
++  WOW64_CONTEXT* WowContext = GetWow64Context(GetTLS().ThreadState());
+   StoreWowContextFromState(WowContext);
+   return WowContext;
+ }
+@@ -798,7 +800,7 @@ static void SynchronousExceptionHandler(FEXCore::Context::Context* CTX, FEXCore:
+   auto Thread = Frame->Thread;
+   // The guest's handlers run on an entry context saved at an earlier entry into the JIT, see RestoreGuestFPCR.
+   Context::SaveGuestFPCR(Thread, Context::ReadFPCR());
+-  WOW64_CONTEXT* WowContext = GetWow64Context();
++  WOW64_CONTEXT* WowContext = GetWow64Context(Thread);
+   Context::StoreWowContextFromState(WowContext);
+ 
+   EXCEPTION_RECORD Record = FEX::Windows::ReconstructExceptionRecordFromSynchronousFault(Frame->SynchronousFaultData);

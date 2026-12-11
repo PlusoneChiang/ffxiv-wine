@@ -1,0 +1,29 @@
+From 610657960f9068d57cb0bc1ef0bc4ad87dcf9e60 Mon Sep 17 00:00:00 2001
+From: Ryan Houdek <Sonicadvance1@gmail.com>
+Date: Mon, 9 Nov 2026 12:22:14 -0800
+Subject: [PATCH 3/7] Ensure serialize isn't covering too much of the
+ instruction space
+
+Makes sure to jump to the second indirect table so it doesn't cover the
+whole row. This time with unittests to ensure it is correct.
+
+Supercedes #6113.
+
+(cherry picked from commit bfad5d69255b41d39ee901df5843a3e25ee80d35)
+---
+ FEXCore/Source/Interface/Core/DiskCache.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index 82f54e056..b1953212c 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -268,7 +268,7 @@ namespace DiskCache {
+   // The current version of the diskcache.
+   // This must be changed any time codegen changes occur!
+   // Be aware of the impact of changing this frequently!
+-  static constexpr uint16_t FormatVersion = 59;
++  static constexpr uint16_t FormatVersion = 60;
+ 
+   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
+ 

@@ -1,0 +1,40 @@
+From 33f8976501383de66c81d24dd7333f2965856ee7 Mon Sep 17 00:00:00 2001
+From: Marc-Aurel Zent <mzent@codeweavers.com>
+Date: Tue, 21 Apr 2026 12:38:57 +0200
+Subject: [PATCH 06/28] ntdll: Make futex spinlock adaptive.
+
+(cherry picked from commit f3faea1ffb39de466455e11581f0e6686c16b63e)
+---
+ dlls/ntdll/sync.c | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
+index f4090d5ed23..7e6a06e2108 100644
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -843,8 +843,24 @@ static struct futex_queue *get_futex_queue( const void *addr )
+ 
+ static void spin_lock( LONG *lock )
+ {
+-    while (InterlockedCompareExchange( lock, -1, 0 ))
++    unsigned int i;
++
++    if (!InterlockedCompareExchange( lock, -1, 0 ))
++        return;
++
++    for (i = 0; i < 64; i++)
++    {
+         YieldProcessor();
++        if (!ReadNoFence( lock ) && !InterlockedCompareExchange( lock, -1, 0 ))
++            return;
++    }
++
++    for (;;)
++    {
++        NtYieldExecution();
++        if (!ReadNoFence( lock ) && !InterlockedCompareExchange( lock, -1, 0 ))
++            return;
++    }
+ }
+ 
+ static void spin_unlock( LONG *lock )
