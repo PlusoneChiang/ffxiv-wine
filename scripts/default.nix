@@ -53,10 +53,7 @@ let
   gnutls = import ./gnutls.nix {
     inherit pkgs target_sdk darwinMinVersionHook addDarwinDepsRecursive libiconv gettext;
   };
-  SDL2 = pkgs.SDL2.overrideAttrs (oldAttrs: {
-    buildInputs = [ target_sdk darwinMinVersionHook libiconv ];
-    preConfigure =''export CFLAGS="-O3 -march=native -mno-avx"'';
-  });
+  inherit (import ./sdl.nix { inherit pkgs darwinMinVersionHook; }) sdl3 sdl2Compat;
 in
 pkgs.stdenv.mkDerivation rec {
   pname = "ffxiv-wine";
@@ -89,7 +86,7 @@ pkgs.stdenv.mkDerivation rec {
     pkgs.darwin.moltenvk
     libiconv
     gettext
-    SDL2
+    sdl2Compat
     pkgs.gst_all_1.gstreamer
     pkgs.gst_all_1.gst-plugins-base
     pkgs.gst_all_1.gst-plugins-good
@@ -112,13 +109,14 @@ pkgs.stdenv.mkDerivation rec {
     export CROSSCFLAGS="-s -O3 -march=native -mno-avx"
     export ac_cv_lib_soname_vulkan=""
     export ac_cv_lib_soname_MoltenVK="libMoltenVK.dylib"
+    export ac_cv_lib_soname_SDL2='@loader_path/../../libSDL2-2.0.0.dylib'
     $CC --version
   '';
 
 
   NIX_LDFLAGS = toString (map (path: "-rpath " + path) (
       map (x: "${pkgs.lib.getLib x}/lib") (
-        pkgs.lib.subtractLists [ target_sdk darwinMinVersionHook ] buildInputs)
+        pkgs.lib.subtractLists [ target_sdk darwinMinVersionHook sdl2Compat ] buildInputs)
     ));
 
   dontPatchELF = true;
@@ -160,6 +158,12 @@ pkgs.stdenv.mkDerivation rec {
     # MoltenVK 由 Wine 動態載入，明確封裝 Nix 選用架構的版本。
     cp ${pkgs.lib.getLib pkgs.darwin.moltenvk}/lib/libMoltenVK.dylib \
       $out${placeholder "out"}/lib/
+    # Wine and sdl2-compat load these libraries dynamically.
+    cp -L ${sdl2Compat}/lib/libSDL2-2.0.0.dylib ${sdl3}/lib/libSDL3.dylib \
+      "$out${placeholder "out"}/lib/"
+    mkdir -p "$out${placeholder "out"}/share/licenses"
+    cp ${sdl2Compat}/share/licenses/sdl2-compat.txt ${sdl3}/share/licenses/SDL3.txt \
+      "$out${placeholder "out"}/share/licenses/"
     cp ${pkgs.lib.getBin pkgs.gst_all_1.gstreamer}/bin/gst-inspect-1.0 \
       $out${placeholder "out"}/bin/
   '';

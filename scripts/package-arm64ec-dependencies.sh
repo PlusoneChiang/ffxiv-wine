@@ -1,5 +1,5 @@
 #!/bin/bash
-# Copy the selected playback plugins and their native library dependencies.
+# Copy native runtime libraries and playback plugins.
 set -euo pipefail
 
 dependencies="$1"
@@ -42,6 +42,10 @@ bundle_library() {
 
 bundle_library "$dependencies/libfreetype.6.dylib"
 bundle_library "$dependencies/libgnutls.30.dylib"
+bundle_library "$dependencies/libSDL2-2.0.0.dylib"
+bundle_library "$dependencies/libSDL3.dylib"
+mkdir -p "$runtime/share/licenses"
+cp "$dependencies/licenses/SDL3.txt" "$dependencies/licenses/sdl2-compat.txt" "$runtime/share/licenses/"
 for plugin in "$dependencies"/plugins/*.dylib; do
     destination="$plugin_dir/${plugin##*/}"
     copy_native "$plugin" "$destination"

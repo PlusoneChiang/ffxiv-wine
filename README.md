@@ -43,9 +43,13 @@ Nix provides the x86_64 Darwin toolchain. The runtime is installed to `wine/x86_
 
 The ARM64EC build also prepares the FEX source and initializes its nested submodules when needed. Apple Clang builds the native Wine components. LLVM-MinGW builds the Windows PE components and the FEX ARM64EC DLL. The runtime is installed to `wine/arm64ec/`. athei FEX tries hardware TSO by default. Set `FEX_HARDWARE_TSO=0` when running Wine to use software TSO.
 
-Replace `v2026.12.11` with the version you want to package. Both targets write the release archive and its SHA-256 checksum to `Release/`.
+Replace `v2026.12.11` with the release version you want to use. Both targets write `ffxiv-wine-{WINE_VERSION}-{ARCH}-{VERSION}.tar.xz` and its `.sha256` file to `Release/`. `WINE_VERSION` is the built runtime's Wine version without the Git revision suffix, and `ARCH` is `ARM64EC` or `x86_64`.
 
 Both builds cache patched Wine sources under `temp/wine-sources/`. The cache key includes the pinned Wine commit and the contents and order of all Wine patches, so a patch change selects a fresh source tree. ARM64EC prepares `temp/fex-src` when that directory is missing. To use a custom source, pass a new output path to `prepare-wine-source.sh` or `prepare-fex-source.sh`, then set `WINE_SOURCE` or `FEX_SOURCE` when building.
+
+### 2026 Steam Controller
+
+Both runtimes use SDL3 through sdl2-compat. To check whether Wine sees the controller, run `./wine/x86_64/bin/wine control joy.cpl` or `./wine/arm64ec/bin/wine control joy.cpl` for your build. If macOS detects the controller but Wine doesn't, check Input Monitoring for the app that launches Wine under System Settings > Privacy & Security.
 
 ## Licensing
 

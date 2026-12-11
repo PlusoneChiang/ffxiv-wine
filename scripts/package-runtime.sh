@@ -23,7 +23,8 @@ fi
 
 nixResultTarget=$(readlink "$nixResult")
 
-if [[ -e "$receipt" && -f "$targetDir/lib/wine/x86_64-unix/ntdll.so" ]]; then
+if [[ -e "$receipt" && -f "$targetDir/lib/wine/x86_64-unix/ntdll.so" &&
+      -f "$targetDir/lib/libSDL2-2.0.0.dylib" && -f "$targetDir/lib/libSDL3.dylib" ]]; then
   current_content=$(<"$receipt")
   if [[ "$current_content" == "$nixResultTarget" ]]; then
     echo "note: The last built wine package matches the current one. No changes made."

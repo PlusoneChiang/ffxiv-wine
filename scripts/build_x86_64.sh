@@ -65,6 +65,12 @@ if [ ! -f "$WINE_DIR/lib/wine/x86_64-unix/ntdll.so" ]; then
   echo "❌ x86_64 Wine build output not found at $WINE_DIR"
   exit 1
 fi
+for dylib in libSDL2-2.0.0.dylib libSDL3.dylib; do
+  if ! xcrun lipo -verify_arch x86_64 "$WINE_DIR/lib/$dylib"; then
+    echo "Expected an x86_64 SDL library at $WINE_DIR/lib/$dylib" >&2
+    exit 1
+  fi
+done
 
 overrides_match_build() {
   local dll

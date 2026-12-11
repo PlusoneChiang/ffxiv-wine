@@ -43,10 +43,14 @@ fi
 
 # Detect architecture from wine binary
 ARCH=$(file -bL "$WINE_DIR/bin/wine" | grep -o 'x86_64\|arm64' || true)
-if [ "$ARCH" != x86_64 ] && [ "$ARCH" != arm64 ]; then
-  echo "❌ Could not detect Wine architecture"
-  exit 1
-fi
+case "$ARCH" in
+  x86_64) PACKAGE_ARCH=x86_64 ;;
+  arm64) PACKAGE_ARCH=ARM64EC ;;
+  *)
+    echo "❌ Could not detect Wine architecture"
+    exit 1
+    ;;
+esac
 if [ "$ARCH" = x86_64 ]; then
   if [ -z "${CSC_NAME:-}" ]; then
     echo "❌ CSC_NAME is required for Wine signing in package step."
@@ -69,7 +73,7 @@ if [ "$ARCH" = x86_64 ]; then
   fi
 fi
 
-ARCHIVE_NAME="wine-macos-${ARCH}-${VERSION}.tar.xz"
+ARCHIVE_NAME="$(bash "$PROJECT_ROOT/scripts/wine-release-name.sh" "$WINE_DIR/bin/wine" "$PACKAGE_ARCH" "$VERSION")"
 TEMP_DIR=$(mktemp -d)
 TEMP_WINE="$TEMP_DIR/wine"
 trap 'rm -rf "$TEMP_DIR"' EXIT

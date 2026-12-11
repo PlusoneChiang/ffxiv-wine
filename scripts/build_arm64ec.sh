@@ -88,7 +88,7 @@ fi
 NIX_BUILD="$(command -v nix-build || true)"
 NIX_BUILD="${NIX_BUILD:-/nix/var/nix/profiles/default/bin/nix-build}"
 if [ ! -x "$NIX_BUILD" ]; then
-    echo "Nix is required to build the Apple Silicon font, TLS, and playback dependencies." >&2
+    echo "Nix is required to build the Apple Silicon runtime dependencies." >&2
     exit 1
 fi
 mkdir -p "$PROJECT_ROOT/temp"
@@ -132,6 +132,7 @@ CC="/usr/bin/clang -arch arm64" CXX="/usr/bin/clang++ -arch arm64" \
     CFLAGS="-O2 -g0" CXXFLAGS="-O2 -g0" CROSSCFLAGS="$CROSS_FLAGS" CROSSLDFLAGS="$CROSS_LINK_FLAGS" \
     ac_cv_lib_soname_freetype='@loader_path/../../libfreetype.6.dylib' \
     ac_cv_lib_soname_gnutls='@loader_path/../../libgnutls.30.dylib' \
+    ac_cv_lib_soname_SDL2='@loader_path/../../libSDL2-2.0.0.dylib' \
     "$WINE_SOURCE/configure" \
     --prefix=/usr/local \
     --enable-archs=arm64ec,aarch64 \
@@ -142,7 +143,8 @@ CC="/usr/bin/clang -arch arm64" CXX="/usr/bin/clang++ -arch arm64" \
     --without-x \
     --with-freetype \
     --with-gnutls \
-    --with-gstreamer
+    --with-gstreamer \
+    --with-sdl
 
 printf 'Installing into a temporary ARM64EC output directory\n'
 GST_REGISTRY_CACHE="$BUILD_DIR/gstreamer-registry.bin"
@@ -180,7 +182,7 @@ done
 cat "$DXMT_DIR/aarch64-unix/winemetal.so" > "$WINE_DIR/lib/wine/aarch64-unix/winemetal.so"
 chmod 755 "$WINE_DIR/lib/wine/aarch64-unix/winemetal.so"
 
-printf 'Packaging font, TLS, and playback dependencies\n'
+printf 'Packaging native runtime dependencies\n'
 bash "$PROJECT_ROOT/scripts/package-arm64ec-dependencies.sh" "$DEPENDENCIES" "$WINE_DIR"
 
 cmp "$PROFILE_SOURCE" "$LOADER_APP/Contents/embedded.provisionprofile"

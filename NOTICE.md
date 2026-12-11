@@ -19,6 +19,8 @@
 
 Libraries packaged through Nix retain their upstream licenses. Playback uses GStreamer, its plug-ins, and FFmpeg. Fonts and TLS use FreeType and GnuTLS, and the x86_64 runtime also includes MoltenVK. FFmpeg's terms depend on the build options used. FEX's native and statically linked dependencies also retain their own notices. [GStreamer licensing](https://gstreamer.freedesktop.org/documentation/frequently-asked-questions/licensing.html) · [FFmpeg licensing](https://www.ffmpeg.org/legal.html) · [MoltenVK license](https://github.com/KhronosGroup/MoltenVK/blob/main/LICENSE)
 
+Both runtimes use sdl2-compat and SDL3 for controller input. Their zlib license notices are included under `share/licenses/`. [sdl2-compat license](https://github.com/libsdl-org/sdl2-compat/blob/release-2.32.74/LICENSE.txt) · [SDL3 license](https://github.com/libsdl-org/SDL/blob/release-3.4.22/LICENSE.txt)
+
 For each runtime release, verify the included dependencies, include their applicable license and copyright notices, provide corresponding source as required by their terms, and confirm the provenance and redistribution rights of prebuilt graphics binaries.
 
 ## Trademarks

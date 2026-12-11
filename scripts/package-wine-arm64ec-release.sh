@@ -41,7 +41,7 @@ for file in "$LOADER_PLIST" "$PROFILE" "$ENTITLEMENTS" "$WINDOWS_DIR/ntdll.dll" 
     "$WINDOWS_DIR/libarm64ecfex.dll" "$WINDOWS_DIR/xtajit64.dll" "$UNIX_DIR/libarm64ecfex.so" \
     "$WINDOWS_DIR/dxgi.dll" "$WINDOWS_DIR/d3d11.dll" "$WINDOWS_DIR/d3d10core.dll" \
     "$WINDOWS_DIR/winemetal.dll" "$WINDOWS_DIR/nvapi64.dll" "$WINDOWS_DIR/nvngx.dll" \
-    "$UNIX_DIR/winemetal.so"; do
+    "$UNIX_DIR/winemetal.so" "$WINE_DIR/lib/libSDL2-2.0.0.dylib" "$WINE_DIR/lib/libSDL3.dylib"; do
     [ -s "$file" ] || fail "Missing $file. Build the runtime with scripts/build_arm64ec.sh first."
 done
 cmp -s "$WINDOWS_DIR/libarm64ecfex.dll" "$WINDOWS_DIR/xtajit64.dll" \
@@ -57,7 +57,7 @@ done
     || fail 'Game Mode support is missing from the Wine loader.'
 PROFILE_TEAM="$(security cms -D -i "$PROFILE" | plutil -extract TeamIdentifier.0 raw -o - -)"
 
-ARCHIVE_NAME="wine-macos-arm64ec-${VERSION}.tar.xz"
+ARCHIVE_NAME="$(bash "$PROJECT_ROOT/scripts/wine-release-name.sh" "$WINE_DIR/bin/wine" ARM64EC "$VERSION")"
 ARCHIVE_PATH="$OUTPUT_DIR/$ARCHIVE_NAME"
 mkdir -p "$OUTPUT_DIR"
 TEMP_ARCHIVE="$(mktemp "$OUTPUT_DIR/.$ARCHIVE_NAME.XXXXXX")"
