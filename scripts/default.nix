@@ -54,6 +54,10 @@ let
     inherit pkgs target_sdk darwinMinVersionHook addDarwinDepsRecursive libiconv gettext;
   };
   inherit (import ./sdl.nix { inherit pkgs darwinMinVersionHook; }) sdl3 sdl2Compat;
+  gst = pkgs.gst_all_1;
+  gstBuildInputs = with gst; [ gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad ]
+    ++ [ (import ./gst-libav.nix pkgs) ];
+  gstPluginPackages = gstBuildInputs ++ [ gst.gst-plugins-ugly ];
 in
 pkgs.stdenv.mkDerivation rec {
   pname = "ffxiv-wine";
@@ -87,12 +91,7 @@ pkgs.stdenv.mkDerivation rec {
     libiconv
     gettext
     sdl2Compat
-    pkgs.gst_all_1.gstreamer
-    pkgs.gst_all_1.gst-plugins-base
-    pkgs.gst_all_1.gst-plugins-good
-    pkgs.gst_all_1.gst-plugins-bad
-    (import ./gst-libav.nix pkgs)
-  ] ++
+  ] ++ gstBuildInputs ++
   map addDarwinDepsRecursive
   [
     pkgs.libinotify-kqueue
@@ -166,6 +165,22 @@ pkgs.stdenv.mkDerivation rec {
       "$out${placeholder "out"}/share/licenses/"
     cp ${pkgs.lib.getBin pkgs.gst_all_1.gstreamer}/bin/gst-inspect-1.0 \
       $out${placeholder "out"}/bin/
+  '';
+
+  passthru.gstreamerPlugins = pkgs.runCommand "winecx-x86_64-gstreamer-plugins" {} ''
+    mkdir -p "$out"
+    # Select playback plugins only from this build's x86_64 package set.
+    for name in coreelements playback asf avi isomp4 matroska libav videoparsersbad \
+        deinterlace audioparsers audioconvert audioresample typefindfunctions videoconvertscale videofilter; do
+      for root in ${pkgs.lib.escapeShellArgs (map pkgs.lib.getLib gstPluginPackages)}; do
+        plugin="$root/lib/gstreamer-1.0/libgst$name.dylib"
+        if [ -f "$plugin" ]; then
+          ln -s "$plugin" "$out/"
+          break
+        fi
+      done
+      test -f "$out/libgst$name.dylib" || { echo "Missing GStreamer plugin: $name" >&2; exit 1; }
+    done
   '';
 
   meta = {

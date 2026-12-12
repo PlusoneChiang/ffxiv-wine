@@ -6,27 +6,23 @@ PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 nixResult="$PROJECT_ROOT/temp/result"
 sourceDir="$nixResult/nix/store"
+plugins="$PROJECT_ROOT/temp/x86_64-gstreamer-plugins"
 targetDir="${WINE_DIR:-$PROJECT_ROOT/wine/x86_64}"
 receipt="$targetDir/.packaged-nix-output"
 
-if [[ ! -d $sourceDir ]]; then
-    echo "warning: Nix build did not succeed. No runtime to package."
-    [ -f "$targetDir/lib/wine/x86_64-unix/ntdll.so" ] && exit 0
-    echo "error: No existing wine package found. Please build Wine first."
-    exit 1
-fi
-
-if [[ ! -L "$nixResult" ]]; then
-  echo "error: Nix build failed."
+if [[ ! -L "$nixResult" || ! -d "$sourceDir" || ! -L "$plugins" || ! -d "$plugins" ]]; then
+    echo "error: Missing Wine or GStreamer build output. Run scripts/build_x86_64.sh first." >&2
   exit 1
 fi
 
 nixResultTarget=$(readlink "$nixResult")
+pluginResultTarget=$(readlink "$plugins")
+packageInputs=$(printf '%s\n' "$nixResultTarget" "$pluginResultTarget")
 
 if [[ -e "$receipt" && -f "$targetDir/lib/wine/x86_64-unix/ntdll.so" &&
       -f "$targetDir/lib/libSDL2-2.0.0.dylib" && -f "$targetDir/lib/libSDL3.dylib" ]]; then
   current_content=$(<"$receipt")
-  if [[ "$current_content" == "$nixResultTarget" ]]; then
+  if [[ "$current_content" == "$packageInputs" ]]; then
     echo "note: The last built wine package matches the current one. No changes made."
     exit 0
   fi
@@ -38,8 +34,11 @@ subDir=$(find "$sourceDir" -type d -mindepth 1 -maxdepth 1 | head -n 1)
 
 rm -rf "$targetDir"
 mkdir -p "$targetDir"
-cp -R "$subDir/"* "$targetDir"
+cp -R "$subDir/"* "$targetDir" || exit 1
 chmod -R u+w "$targetDir"
+mkdir -p "$targetDir/lib/gstreamer-1.0"
+cp -L "$plugins"/*.dylib "$targetDir/lib/gstreamer-1.0/" || exit 1
+chmod u+w "$targetDir/lib/gstreamer-1.0/"*.dylib || exit 1
 
 libDir="$targetDir/lib"
 mkdir -p "$libDir"
@@ -184,80 +183,4 @@ find "$targetDir" -type f | while read file; do
     fi
 done
 
-# Copy GStreamer core libraries first - 這些是所有插件的依賴
-echo "note: Copying GStreamer core libraries..."
-for gstLibStore in /nix/store/*gstreamer-*/lib /nix/store/*gst-plugins-*/lib; do
-    if [[ -d "$gstLibStore" ]]; then
-        for gstLib in "$gstLibStore"/libgst*.dylib; do
-            if [[ -f "$gstLib" && ! -L "$gstLib" ]]; then
-                gstLibName=$(basename "$gstLib")
-                if [[ ! -f "$libDir/$gstLibName" ]]; then
-                    echo "note: Copying core library: $gstLibName"
-                    cp "$gstLib" "$libDir/"
-                    chmod +w "$libDir/$gstLibName"
-                    codesign --remove-signature "$libDir/$gstLibName" 2>/dev/null || true
-                    process_dylib_dependecy "$gstLib"
-                fi
-            fi
-        done
-    fi
-done
-
-# Copy minimal GStreamer plugins - 只包含視頻播放必需的插件
-echo "note: Copying minimal GStreamer plugins for video playback..."
-gstPluginDir="$libDir/gstreamer-1.0"
-mkdir -p "$gstPluginDir"
-
-# 定義 FFXIV 過場動畫所需的最小插件集
-# 這些插件足以支持常見的視頻格式 (H.264/HEVC in AVI/MP4)
-REQUIRED_PLUGINS=(
-    # 核心插件
-    "libgstcoreelements.dylib"     # 基礎元素 (filesrc, typefind 等)
-    "libgstplayback.dylib"         # 播放支援
-
-    # 容器格式
-    "libgstasf.dylib"              # ASF/WMV 容器 (FFXIV 過場動畫)
-    "libgstavi.dylib"              # AVI 容器
-    "libgstisomp4.dylib"           # MP4/MOV 容器
-    "libgstmatroska.dylib"         # MKV 容器 (備用)
-    "libaom.3.dylib"               # AV1 解碼器 (備用)
-
-    # 視頻解碼 (基礎)
-    "libgstlibav.dylib"            # FFmpeg 解碼器 (支持 H.264/HEVC/VC-1/WMA 等)
-    "libgstvideoparsersbad.dylib"  # 視頻解析器
-    "libgstdeinterlace.dylib"      # 視頻去交錯
-
-    # 音頻解碼 (基礎)
-    "libgstaudioparsers.dylib"     # 音頻解析器
-    "libgstaudioconvert.dylib"     # 音頻轉換
-    "libgstaudioresample.dylib"    # 音頻重採樣
-
-    # 類型檢測
-    "libgsttypefindfunctions.dylib" # 自動檢測檔案類型
-
-    # 視頻處理
-    "libgstvideoconvertscale.dylib" # 視頻縮放和轉換
-    "libgstvideofilter.dylib"       # 視頻濾鏡 (包含 videoflip)
-)
-
-for pluginStore in /nix/store/*gstreamer-*/lib/gstreamer-1.0 /nix/store/*gst-plugins-*/lib/gstreamer-1.0 /nix/store/*gst-libav-*/lib/gstreamer-1.0; do
-    if [[ -d "$pluginStore" ]]; then
-        for requiredPlugin in "${REQUIRED_PLUGINS[@]}"; do
-            plugin="$pluginStore/$requiredPlugin"
-            if [[ -f "$plugin" && ! -L "$plugin" ]]; then
-                pluginName=$(basename "$plugin")
-                if [[ ! -f "$gstPluginDir/$pluginName" ]]; then
-                    echo "note: Copying required plugin: $pluginName"
-                    cp "$plugin" "$gstPluginDir/"
-                    chmod +w "$gstPluginDir/$pluginName"
-                    codesign --remove-signature "$gstPluginDir/$pluginName" 2>/dev/null || true
-                    process_binary "$gstPluginDir/$pluginName"
-                fi
-            fi
-        done
-    fi
-done
-
-echo "note: Packaged $(ls -1 "$gstPluginDir" | wc -l) GStreamer plugins (minimal set)"
-
-printf '%s\n' "$nixResultTarget" > "$receipt"
+printf '%s\n' "$packageInputs" > "$receipt"

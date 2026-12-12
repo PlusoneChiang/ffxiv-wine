@@ -59,6 +59,9 @@ CPU_COUNT=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
 "$NIX_BUILD" "$SCRIPT_DIR/default.nix" --out-link "$PROJECT_ROOT/temp/result" \
   --max-jobs "$CPU_COUNT" --argstr darwinMinVersion "$MACOSX_DEPLOYMENT_TARGET" \
   --argstr wineSource "$WINE_SOURCE"
+"$NIX_BUILD" "$SCRIPT_DIR/default.nix" -A gstreamerPlugins \
+  --out-link "$PROJECT_ROOT/temp/x86_64-gstreamer-plugins" \
+  --argstr darwinMinVersion "$MACOSX_DEPLOYMENT_TARGET" --argstr wineSource "$WINE_SOURCE"
 "$SCRIPT_DIR/package-runtime.sh"
 
 if [ ! -f "$WINE_DIR/lib/wine/x86_64-unix/ntdll.so" ]; then
@@ -82,9 +85,9 @@ overrides_match_build() {
     -exec codesign --verify --strict {} + 2>/dev/null
 }
 
-NIX_RESULT="$(readlink "$PROJECT_ROOT/temp/result")"
 SIGNING_FINGERPRINT="$(
-  printf '%s\n' "$CSC_NAME" "$NIX_RESULT"
+  printf '%s\n' "$CSC_NAME"
+  cat "$WINE_DIR/.packaged-nix-output"
   shasum -a 256 "$ENTITLEMENTS_PATH" "$SCRIPT_DIR/build_x86_64.sh"
   cd "$OVERRIDES_DIR" &&
     shasum -a 256 "${X86_DLLS[@]/#/x86_64-windows/}" x86_64-unix/winemetal.so
