@@ -1,5 +1,6 @@
 #!/bin/bash
-# Build and sign the Apple Silicon Wine runtime with FEX and DXMT.
+# Build and sign the Apple Silicon Wine runtime with FEX.
+# Usage: ./scripts/build_arm64ec.sh [dxmt|mullion]
 # Use LLVM_MINGW_BIN, the local temp/llvm-mingw/bin directory, or PATH.
 # Set WINE_SOURCE and FEX_SOURCE to prepared source trees when using custom paths.
 # Use the Wine distribution profile in the home directory and sign with CSC_NAME.
@@ -17,15 +18,28 @@ DEPENDENCIES="$PROJECT_ROOT/temp/wine-arm64ec-dependencies"
 CROSS_FLAGS="-O2 -g0"
 # Match PE file offsets to the macOS page size while keeping Wine's section alignment.
 CROSS_LINK_FLAGS="-s -Wl,--file-alignment,$(getconf PAGESIZE)"
-DXMT_DIR="$PROJECT_ROOT/overrides/lib/wine"
-DXMT_DLLS=(d3d10core.dll d3d11.dll dxgi.dll winemetal.dll nvapi64.dll nvngx.dll)
 PROFILE_SOURCE="$HOME/XTC_Wine_ARM64_Distribution.provisionprofile"
 WINE_BUNDLE_ID="com.xivthecalamity.winecx.loader"
+
+if [ "$#" -gt 1 ]; then
+    printf 'Usage: %s [dxmt|mullion]\n' "$0" >&2
+    exit 1
+fi
+source "$PROJECT_ROOT/scripts/graphics-overrides.sh"
+select_graphics_overrides "$PROJECT_ROOT" aarch64 "$@"
 
 if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
     echo "Run this script from a native arm64 shell on Apple Silicon macOS." >&2
     exit 1
 fi
+mkdir -p "$PROJECT_ROOT/temp"
+BUILD_LOCK="$PROJECT_ROOT/temp/.arm64ec-build.lock"
+if ! /usr/bin/shlock -f "$BUILD_LOCK" -p "$$"; then
+    echo 'Another ARM64EC build is already running.' >&2
+    exit 1
+fi
+trap 'rm -f "$BUILD_LOCK"' EXIT
+
 if [ -z "${WINE_SOURCE:-}" ]; then
     WINE_SOURCE="$("$PROJECT_ROOT/scripts/prepare-wine-source.sh" --for-build)"
 fi
@@ -72,13 +86,7 @@ for tool in aarch64-w64-mingw32-clang arm64ec-w64-mingw32-clang arm64ec-w64-ming
         exit 1
     fi
 done
-for dll in "${DXMT_DLLS[@]}"; do
-    if ! llvm-readobj --file-headers "$DXMT_DIR/aarch64-windows/$dll" | grep -Fx 'Format: COFF-ARM64X' >/dev/null; then
-        echo "Expected an ARM64X DXMT module at $DXMT_DIR/aarch64-windows/$dll" >&2
-        exit 1
-    fi
-done
-xcrun lipo "$DXMT_DIR/aarch64-unix/winemetal.so" -verify_arch arm64
+validate_graphics_overrides
 
 # Use Homebrew Bison when the system version is too old for Wine.
 if [ "$(command -v bison)" = /usr/bin/bison ] && [ -x /opt/homebrew/opt/bison/bin/bison ]; then
@@ -91,8 +99,8 @@ if [ ! -x "$NIX_BUILD" ]; then
     echo "Nix is required to build the Apple Silicon runtime dependencies." >&2
     exit 1
 fi
-mkdir -p "$PROJECT_ROOT/temp"
 "$NIX_BUILD" "$PROJECT_ROOT/scripts/arm64ec-dependencies.nix" --out-link "$DEPENDENCIES"
+DEPENDENCIES="$(cd "$DEPENDENCIES" && pwd -P)"
 source "$DEPENDENCIES/configure.env"
 
 SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
@@ -102,49 +110,92 @@ export CODESIGN_IDENTITY="$CSC_NAME"
 # Use a relative profile path in the generated Wine Makefile.
 export PROVISIONING_PROFILE=wine-arm64.provisionprofile
 mkdir -p "$BUILD_DIR"
-cp "$PROFILE_SOURCE" "$BUILD_DIR/$PROVISIONING_PROFILE"
 cd "$BUILD_DIR"
 BUILD_DIR="$PWD"
+if ! cmp -s "$PROFILE_SOURCE" "$PROVISIONING_PROFILE"; then
+    cp "$PROFILE_SOURCE" "$PROVISIONING_PROFILE"
+fi
 
 JOBS="${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
-cmake -S "$FEX_SOURCE" -B "$FEX_BUILD_DIR/arm64ec" \
-    -DCMAKE_TOOLCHAIN_FILE="$FEX_SOURCE/Data/CMake/toolchain_mingw.cmake" \
-    -DMINGW_TRIPLE=arm64ec-w64-mingw32 -DCMAKE_BUILD_TYPE=Release \
-    -DENABLE_LTO=OFF -DBUILD_TESTING=OFF -DENABLE_FEXCORE_PROFILER=ON \
-    -DTUNE_CPU=none -DRANGES_NATIVE=OFF
-cmake --build "$FEX_BUILD_DIR/arm64ec" --parallel "$JOBS" --target arm64ecfex
+TOOLCHAIN_FINGERPRINT="$(
+    {
+        printf '%s\n' "$SDKROOT" "$MACOSX_DEPLOYMENT_TARGET"
+        shasum -a 256 "$SDKROOT/SDKSettings.plist" || exit
+        /usr/bin/clang --version || exit
+        for compiler in aarch64-w64-mingw32-clang arm64ec-w64-mingw32-clang \
+            arm64ec-w64-mingw32-clang++ x86_64-w64-mingw32-clang; do
+            command -v "$compiler" || exit
+            "$compiler" --version || exit
+        done
+    } | shasum -a 256 | awk '{print $1}'
+)"
 
-cmake -S "$FEX_SOURCE/Source/Windows/UnixLib" -B "$FEX_BUILD_DIR/unix" \
-    -DCMAKE_CXX_COMPILER=/usr/bin/clang++ -DCMAKE_CXX_STANDARD=17 \
-    -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=27.0
+FEX_PE_FLAGS=(
+    -DCMAKE_TOOLCHAIN_FILE="$FEX_SOURCE/Data/CMake/toolchain_mingw.cmake"
+    -DMINGW_TRIPLE=arm64ec-w64-mingw32 -DCMAKE_BUILD_TYPE=Release
+    -DENABLE_LTO=OFF -DBUILD_TESTING=OFF -DENABLE_FEXCORE_PROFILER=ON
+    -DTUNE_CPU=none -DRANGES_NATIVE=OFF
+)
+FEX_UNIX_FLAGS=(
+    -DCMAKE_CXX_COMPILER=/usr/bin/clang++ -DCMAKE_CXX_STANDARD=17
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64
+    -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET"
+)
+FEX_FINGERPRINT="$(
+    {
+        printf '%s\n' "$TOOLCHAIN_FINGERPRINT" "$FEX_SOURCE" "${CMAKE_GENERATOR:-}" \
+            "${CFLAGS:-}" "${CXXFLAGS:-}" "${LDFLAGS:-}" \
+            "${FEX_PE_FLAGS[@]}" "${FEX_UNIX_FLAGS[@]}"
+        shasum -a 256 "$FEX_SOURCE/Data/CMake/toolchain_mingw.cmake" || exit
+        cmake --version
+    } | shasum -a 256 | awk '{print $1}'
+)"
+FEX_CONFIGURED="$FEX_BUILD_DIR/.configured"
+if [ ! -f "$FEX_BUILD_DIR/arm64ec/CMakeCache.txt" ] || [ ! -f "$FEX_BUILD_DIR/unix/CMakeCache.txt" ] ||
+    [ ! -f "$FEX_CONFIGURED" ] || [ "$(cat "$FEX_CONFIGURED")" != "$FEX_FINGERPRINT" ]; then
+    rm -f "$FEX_CONFIGURED"
+    rm -rf "$FEX_BUILD_DIR/arm64ec" "$FEX_BUILD_DIR/unix"
+    cmake -S "$FEX_SOURCE" -B "$FEX_BUILD_DIR/arm64ec" "${FEX_PE_FLAGS[@]}"
+    cmake -S "$FEX_SOURCE/Source/Windows/UnixLib" -B "$FEX_BUILD_DIR/unix" "${FEX_UNIX_FLAGS[@]}"
+    printf '%s\n' "$FEX_FINGERPRINT" > "$FEX_CONFIGURED"
+fi
+cmake --build "$FEX_BUILD_DIR/arm64ec" --parallel "$JOBS" --target arm64ecfex
 cmake --build "$FEX_BUILD_DIR/unix" --parallel "$JOBS" --target arm64ecfex_unixlib
 
 test -f "$FEX_BUILD_DIR/arm64ec/Bin/libarm64ecfex.dll"
 xcrun lipo "$FEX_BUILD_DIR/unix/libarm64ecfex.so" -verify_arch arm64
 printf 'FEX ARM64EC built in %s\n' "$FEX_BUILD_DIR"
 
-# Wine's make rules do not rebuild existing outputs when only flags change.
-if [ -f Makefile ] && { ! grep -Fxq "arm64ec_CFLAGS = $CROSS_FLAGS" Makefile ||
-    ! grep -Fq "arm64ec_LDFLAGS = $CROSS_LINK_FLAGS" Makefile; }; then
-    make clean
+WINE_CONFIGURE_ENV=(
+    'CC=/usr/bin/clang -arch arm64' 'CXX=/usr/bin/clang++ -arch arm64'
+    'CFLAGS=-O2 -g0' 'CXXFLAGS=-O2 -g0' CROSSCFLAGS="$CROSS_FLAGS" CROSSLDFLAGS="$CROSS_LINK_FLAGS"
+    ac_cv_lib_soname_freetype='@loader_path/../../libfreetype.6.dylib'
+    ac_cv_lib_soname_gnutls='@loader_path/../../libgnutls.30.dylib'
+    ac_cv_lib_soname_SDL2='@loader_path/../../libSDL2-2.0.0.dylib'
+)
+WINE_CONFIGURE_FLAGS=(
+    --prefix=/usr/local --enable-archs=arm64ec,aarch64 --enable-silent-rules
+    --with-mingw=llvm-mingw --disable-tests --disable-ir50_32 --without-x
+    --with-freetype --with-gnutls --with-gstreamer --with-sdl
+)
+WINE_FINGERPRINT="$(
+    {
+        printf '%s\n' "$TOOLCHAIN_FINGERPRINT" "$DEPENDENCIES" "$PROVISIONING_PROFILE" \
+            "${CPPFLAGS:-}" "${LDFLAGS:-}" "${LIBS:-}" \
+            "${WINE_CONFIGURE_ENV[@]}" "${WINE_CONFIGURE_FLAGS[@]}"
+        shasum -a 256 "$WINE_SOURCE/configure"
+    } | shasum -a 256 | awk '{print $1}'
+)"
+if [ ! -f Makefile ] || [ ! -f config.status ] || [ ! -f .configured ] ||
+    [ "$(cat .configured)" != "$WINE_FINGERPRINT" ]; then
+    rm -f .configured
+    # Wine's make rules cannot detect a change to compiler flags or the source path.
+    if [ -f Makefile ]; then
+        make -o Makefile clean
+    fi
+    env "${WINE_CONFIGURE_ENV[@]}" "$WINE_SOURCE/configure" "${WINE_CONFIGURE_FLAGS[@]}"
+    printf '%s\n' "$WINE_FINGERPRINT" > .configured
 fi
-CC="/usr/bin/clang -arch arm64" CXX="/usr/bin/clang++ -arch arm64" \
-    CFLAGS="-O2 -g0" CXXFLAGS="-O2 -g0" CROSSCFLAGS="$CROSS_FLAGS" CROSSLDFLAGS="$CROSS_LINK_FLAGS" \
-    ac_cv_lib_soname_freetype='@loader_path/../../libfreetype.6.dylib' \
-    ac_cv_lib_soname_gnutls='@loader_path/../../libgnutls.30.dylib' \
-    ac_cv_lib_soname_SDL2='@loader_path/../../libSDL2-2.0.0.dylib' \
-    "$WINE_SOURCE/configure" \
-    --prefix=/usr/local \
-    --enable-archs=arm64ec,aarch64 \
-    --enable-silent-rules \
-    --with-mingw=llvm-mingw \
-    --disable-tests \
-    --disable-ir50_32 \
-    --without-x \
-    --with-freetype \
-    --with-gnutls \
-    --with-gstreamer \
-    --with-sdl
 
 printf 'Installing into a temporary ARM64EC output directory\n'
 GST_REGISTRY_CACHE="$BUILD_DIR/gstreamer-registry.bin"
@@ -159,7 +210,7 @@ cleanup() {
     rm -rf "$STAGING_DIR"
     rm -f "$GST_REGISTRY_CACHE"
 }
-trap cleanup EXIT
+trap 'cleanup; rm -f "$BUILD_LOCK"' EXIT
 # The loader receives its distribution signature after all modifications are complete.
 make -j "$JOBS" install-lib prefix="$WINE_DIR" DESTDIR= CODESIGN_IDENTITY=-
 LOADER_APP="$WINE_DIR/lib/wine/aarch64-unix/wine.app"
@@ -174,13 +225,7 @@ llvm-strip --strip-all -o "$WINDOWS_DIR/libarm64ecfex.dll" "$FEX_DLL"
 ln -f "$WINDOWS_DIR/libarm64ecfex.dll" "$WINDOWS_DIR/xtajit64.dll"
 cp "$FEX_BUILD_DIR/unix/libarm64ecfex.so" "$WINE_DIR/lib/wine/aarch64-unix/"
 
-printf 'Applying ARM64 DXMT overrides\n'
-# Copy the file contents because macOS cp can propagate download quarantine metadata.
-for dll in "${DXMT_DLLS[@]}"; do
-    cat "$DXMT_DIR/aarch64-windows/$dll" > "$WINDOWS_DIR/$dll"
-done
-cat "$DXMT_DIR/aarch64-unix/winemetal.so" > "$WINE_DIR/lib/wine/aarch64-unix/winemetal.so"
-chmod 755 "$WINE_DIR/lib/wine/aarch64-unix/winemetal.so"
+apply_graphics_overrides "$WINE_DIR"
 
 printf 'Packaging native runtime dependencies\n'
 bash "$PROJECT_ROOT/scripts/package-arm64ec-dependencies.sh" "$DEPENDENCIES" "$WINE_DIR"
@@ -233,14 +278,4 @@ else
     fi
     mv "$WINE_DIR" "$INSTALL_DIR"
 fi
-cleanup
-trap - EXIT
-
-cd "$PROJECT_ROOT"
-if [ "$BUILD_DIR" = "$DEFAULT_BUILD_DIR" ]; then
-    rm -rf "$DEFAULT_BUILD_DIR"
-fi
-rm -rf "$FEX_BUILD_DIR"
-rm -f "$DEPENDENCIES"
-
 printf 'Wine ARM64EC installed in %s\n' "$INSTALL_DIR"

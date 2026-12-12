@@ -1,5 +1,5 @@
 #!/bin/bash
-# Re-sign and package the ARM64EC Wine runtime with FEX and DXMT.
+# Re-sign and package the ARM64EC Wine runtime with FEX and the built graphics backend.
 # Run build_arm64ec.sh first and set CSC_NAME to its signing identity.
 # Usage: ./scripts/package-wine-arm64ec-release.sh [version]
 
@@ -64,6 +64,9 @@ TEMP_ARCHIVE="$(mktemp "$OUTPUT_DIR/.$ARCHIVE_NAME.XXXXXX")"
 trap 'rm -f "$TEMP_ARCHIVE" "$TEMP_ARCHIVE.sha256"' EXIT
 
 printf 'Re-signing the ARM64EC Wine runtime in %s\n' "$WINE_DIR"
+if [ -s "$WINE_DIR/.graphics-backend" ]; then
+    printf 'Graphics: %s\n' "$(cat "$WINE_DIR/.graphics-backend")"
+fi
 codesign --force --timestamp=none --sign "$CSC_NAME" "${NATIVE_FILES[@]}"
 codesign --force --timestamp=none --sign "$CSC_NAME" --entitlements "$ENTITLEMENTS" "$LOADER_APP"
 codesign --verify --deep --strict -R '=anchor apple generic' "$LOADER_APP" "${NATIVE_FILES[@]}"

@@ -5,10 +5,13 @@ Subject: [PATCH 13/28] winemac: Add D3D Metal interface.
 
 (cherry picked from commit b8b7e044609b7c06c44cd609f81635d47ee59548)
 ---
- dlls/winemac.drv/Makefile.in |   1 +
- dlls/winemac.drv/d3dmetal.c  | 294 +++++++++++++++++++++++++++++++++++
- include/wine/gdi_driver.h    |   2 +
- 3 files changed, 297 insertions(+)
+ dlls/winemac.drv/Makefile.in    |   1 +
+ dlls/winemac.drv/cocoa_window.m |  35 ++++++
+ dlls/winemac.drv/d3dmetal.c     | 272 ++++++++++++++++++++++++++++++++++++++++
+ dlls/winemac.drv/macdrv.h       |   2 +
+ dlls/winemac.drv/window.c       |  15 +--
+ include/wine/gdi_driver.h       |   1 +
+ 6 files changed, 319 insertions(+), 7 deletions(-)
  create mode 100644 dlls/winemac.drv/d3dmetal.c
 
 diff --git a/dlls/winemac.drv/Makefile.in b/dlls/winemac.drv/Makefile.in
@@ -23,12 +26,89 @@ index 7efe2991ef7..205152a25da 100644
  	display.c \
  	dllmain.c \
  	event.c \
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index 0b6243d68e1..a6027d6cb15 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -236,6 +236,8 @@ @interface WineBaseView : NSView
+ @interface WineMetalView : WineBaseView
+ {
+     id<MTLDevice> _device;
++@public
++    struct client_surface *d3dmetal_client_surface;
+ }
+
+     - (id) initWithFrame:(NSRect)frame device:(id<MTLDevice>)device;
+@@ -262,6 +264,8 @@ @interface WineContentView : WineBaseView <NSTextInput, NSViewLayerContentScaleD
+
+     WineMetalView *_metalView;
+     NSMutableDictionary<NSNumber*, CALayerHost*>* _caLayerHosts;
++@public
++    struct client_surface *d3dmetal_client_surface;
+ }
+
+ @property (readonly, nonatomic) BOOL everHadGLContext;
+@@ -3582,12 +3586,32 @@ void macdrv_release_metal_device(id<MTLDevice> device)
+ }
+ }
+
++WineContentView *macdrv_d3dmetal_bind_client_surface(struct client_surface *client)
++{
++    WineContentView *view = impl_from_client_surface(client)->cocoa_view;
++
++    view->d3dmetal_client_surface = client;
++    return [view retain];
++}
++
++void macdrv_d3dmetal_release_client_view(WineContentView *view)
++{
++    OnMainThreadAsync(^{ [view release]; });
++}
++
+ WineMetalView *macdrv_view_create_metal_view(WineContentView *view, id<MTLDevice> device)
+ {
+     __block WineMetalView *metalView;
+
++    if (!view || !device) return NULL;
+     OnMainThread(^{
+         metalView = [view newMetalViewWithDevice:device];
++        if (metalView && view->d3dmetal_client_surface && !metalView->d3dmetal_client_surface)
++        {
++            /* The swap chain must keep its surface after release_win_data(). */
++            metalView->d3dmetal_client_surface = view->d3dmetal_client_surface;
++            client_surface_add_ref(metalView->d3dmetal_client_surface);
++        }
+     });
+
+     return metalView;
+@@ -3606,10 +3630,21 @@ void macdrv_release_metal_device(id<MTLDevice> device)
+
+ void macdrv_view_release_metal_view(WineMetalView *view)
+ {
++    struct client_surface *client;
++
++    if (!view) return;
++    client = view->d3dmetal_client_surface;
+     OnMainThread(^{
+         [view removeFromSuperview];
+         [view release];
+     });
++    if (client) client_surface_release(client);
++}
++
++DECLSPEC_EXPORT void d3d_present_client_surface(WineMetalView *view)
++{
++    if (view && view->d3dmetal_client_surface)
++        client_surface_present(view->d3dmetal_client_surface);
+ }
+
+ @protocol WineMetalSwapChain <NSObject>
 diff --git a/dlls/winemac.drv/d3dmetal.c b/dlls/winemac.drv/d3dmetal.c
 new file mode 100644
-index 00000000000..4b4a1275b4a
+index 00000000000..6f33c59e371
 --- /dev/null
 +++ b/dlls/winemac.drv/d3dmetal.c
-@@ -0,0 +1,294 @@
+@@ -0,0 +1,272 @@
 +/*
 + * Mac graphics driver hooks used by D3DMetal (part of the Apple Game Porting Toolkit)
 + *
@@ -65,7 +145,6 @@ index 00000000000..4b4a1275b4a
 +
 +typedef LONG LSTATUS;
 +
-+struct d3dmetal_macdrv_view_data;
 +struct d3dmetal_macdrv_win_data;
 +
 +struct macdrv_functions_t
@@ -74,11 +153,11 @@ index 00000000000..4b4a1275b4a
 +    struct d3dmetal_macdrv_win_data* (*get_win_data)(HWND hwnd);
 +    void (*release_win_data)(struct d3dmetal_macdrv_win_data *data);
 +    WineWindow *(*macdrv_get_cocoa_window)(HWND hwnd, BOOL require_on_screen);
-+    void *(*macdrv_create_metal_device)(void);
-+    void (*macdrv_release_metal_device)(void *d);
-+    struct d3dmetal_macdrv_view_data *(*macdrv_view_create_metal_view)(WineContentView *v, void *d);
-+    CAMetalLayer *(*macdrv_view_get_metal_layer)(struct d3dmetal_macdrv_view_data *v);
-+    void (*macdrv_view_release_metal_view)(struct d3dmetal_macdrv_view_data *v);
++    MTLDevice_id (*macdrv_create_metal_device)(void);
++    void (*macdrv_release_metal_device)(MTLDevice_id device);
++    WineMetalView *(*macdrv_view_create_metal_view)(WineContentView *view, MTLDevice_id device);
++    CAMetalLayer *(*macdrv_view_get_metal_layer)(WineMetalView *view);
++    void (*macdrv_view_release_metal_view)(WineMetalView *view);
 +    void (*on_main_thread)(dispatch_block_t b);
 +    LSTATUS(WINAPI*RegQueryValueExA)(HKEY, LPCSTR, LPDWORD, LPDWORD, BYTE*, LPDWORD);
 +    LSTATUS(WINAPI*RegSetValueExA)(HKEY, LPCSTR, DWORD, DWORD, const BYTE*, DWORD);
@@ -97,30 +176,31 @@ index 00000000000..4b4a1275b4a
 +};
 +C_ASSERT(sizeof(struct macdrv_functions_t) == 192);
 +
-+struct d3dmetal_macdrv_view_data
-+{
-+    struct client_surface *client;
-+    CAMetalLayer *metal_layer;
-+};
-+
 +/* macdrv private window data expected by D3DMetal */
 +struct d3dmetal_macdrv_win_data
 +{
-+    char pad_hwnd[sizeof(HWND)];
-+    char pad_cocoa_window[sizeof(WineWindow *)];
-+    char pad_cocoa_view[sizeof(WineContentView *)];
-+    struct d3dmetal_macdrv_view_data *client_cocoa_view;
-+    char pad_window_rect[sizeof(RECT)];
-+    char pad_whole_rect[sizeof(RECT)];
-+    char pad_client_rect[sizeof(RECT)];
-+    char pad_pixel_format[sizeof(int)];
-+    char pad_color_key[sizeof(COLORREF)];
-+    char pad_drag_event[sizeof(HANDLE)];
-+    char pad_flags[sizeof(unsigned int)];  /* bitfields */
-+    void *padding[2];
++    HWND hwnd;
++    WineWindow *cocoa_window;
++    WineContentView *cocoa_view;
++    WineContentView *client_cocoa_view;
++    RECT window_rect;
++    RECT whole_rect;
++    RECT client_rect;
++    int pixel_format;
++    COLORREF color_key;
++    HANDLE drag_event;
++    unsigned int on_screen : 1;
++    unsigned int shaped : 1;
++    unsigned int layered : 1;
++    unsigned int ulw_layered : 1;
++    unsigned int per_pixel_alpha : 1;
++    unsigned int minimized : 1;
++    struct client_surface *client;
++    void *reserved;
 +};
 +
 +C_ASSERT(sizeof(struct d3dmetal_macdrv_win_data) == 120);
++C_ASSERT(offsetof(struct d3dmetal_macdrv_win_data, client_cocoa_view) == 24);
 +
 +static void my_macdrv_init_display_devices(BOOL p1)
 +{
@@ -129,24 +209,39 @@ index 00000000000..4b4a1275b4a
 +
 +static struct d3dmetal_macdrv_win_data *my_get_win_data(HWND hwnd)
 +{
-+    struct client_surface *client;
-+    struct macdrv_client_surface *surface;
 +    struct d3dmetal_macdrv_win_data *d3dm_data;
++    struct macdrv_win_data *data;
++    struct client_surface *client;
++
 +    TRACE("get_win_data %p\n", hwnd);
 +
-+    client = get_unused_client_surface( hwnd, 0, FALSE );
-+    surface = impl_from_client_surface(client);
-+    if (!macdrv_client_surface_acquire_metal_swapchain(surface))
++    if (!(d3dm_data = calloc(1, sizeof(*d3dm_data)))) return NULL;
++    d3dm_data->hwnd = hwnd;
++    d3dm_data->color_key = CLR_INVALID;
++
++    /* Each swap chain owns a view. Create it outside the win_data lock. */
++    if (!(client = macdrv_CreateClientSurface(hwnd, 0, FALSE))) return d3dm_data;
++    if (!(data = get_win_data(hwnd)))
 +    {
 +        client_surface_release(client);
-+        return NULL;
++        return d3dm_data;
 +    }
 +
-+    d3dm_data = calloc(1, sizeof(*d3dm_data));
-+    d3dm_data->client_cocoa_view = calloc(1, sizeof(*d3dm_data->client_cocoa_view));
-+    d3dm_data->client_cocoa_view->client = client;
-+    d3dm_data->client_cocoa_view->metal_layer = macdrv_swapchain_get_layer(surface->metal_swapchain);
++    d3dm_data->cocoa_window = data->cocoa_window;
++    d3dm_data->window_rect = data->rects.window;
++    d3dm_data->whole_rect = data->rects.visible;
++    d3dm_data->client_rect = data->rects.client;
++    d3dm_data->drag_event = data->drag_event;
++    d3dm_data->on_screen = data->on_screen;
++    d3dm_data->shaped = data->shaped;
++    d3dm_data->layered = data->layered;
++    d3dm_data->ulw_layered = data->ulw_layered;
++    d3dm_data->per_pixel_alpha = data->per_pixel_alpha;
++    d3dm_data->minimized = data->minimized;
++    release_win_data(data);
 +
++    d3dm_data->client = client;
++    d3dm_data->client_cocoa_view = macdrv_d3dmetal_bind_client_surface(client);
 +    use_window_client_surface(client, TRUE);
 +    return d3dm_data;
 +}
@@ -155,9 +250,12 @@ index 00000000000..4b4a1275b4a
 +{
 +    TRACE("release_win_data %p\n", data);
 +
-+    if (!data)
-+        return;
-+
++    if (!data) return;
++    if (data->client)
++    {
++        client_surface_release(data->client);
++        macdrv_d3dmetal_release_client_view(data->client_cocoa_view);
++    }
 +    free(data);
 +}
 +
@@ -167,44 +265,10 @@ index 00000000000..4b4a1275b4a
 +    return macdrv_get_cocoa_window(hwnd, require_on_screen);
 +}
 +
-+static void *my_macdrv_create_metal_device(void)
-+{
-+    TRACE("macdrv_create_metal_device no-op\n");
-+    return NULL;
-+}
-+
-+static void my_macdrv_release_metal_device(void *d)
-+{
-+    TRACE("macdrv_release_metal_device no-op%p\n", d);
-+}
-+
-+static struct d3dmetal_macdrv_view_data *my_macdrv_view_create_metal_view(WineContentView *v, void *d)
-+{
-+    TRACE("macdrv_view_create_metal_view %p %p\n", v, d);
-+    return (struct d3dmetal_macdrv_view_data *)v;
-+}
-+
-+static CAMetalLayer *my_macdrv_view_get_metal_layer(struct d3dmetal_macdrv_view_data *v)
-+{
-+    TRACE("macdrv_view_get_metal_layer %p\n", v);
-+    return v->metal_layer;
-+}
-+
-+static void my_macdrv_view_release_metal_view(struct d3dmetal_macdrv_view_data *v)
-+{
-+    TRACE("macdrv_view_release_metal_view %p\n", v);
-+
-+    if (!v)
-+        return;
-+    client_surface_release(v->client);
-+    free(v);
-+}
-+
 +static void my_OnMainThread(dispatch_block_t b)
 +{
 +    FIXME("OnMainThread %p - unimplemented\n", b);
 +}
-+
 +
 +static LSTATUS WINAPI my_RegQueryValueExA(HKEY p1, LPCSTR p2, LPDWORD p3, LPDWORD p4, BYTE* p5, LPDWORD p6)
 +{
@@ -296,11 +360,11 @@ index 00000000000..4b4a1275b4a
 +    &my_get_win_data,
 +    &my_release_win_data,
 +    &my_macdrv_get_cocoa_window,
-+    &my_macdrv_create_metal_device,
-+    &my_macdrv_release_metal_device,
-+    &my_macdrv_view_create_metal_view,
-+    &my_macdrv_view_get_metal_layer,
-+    &my_macdrv_view_release_metal_view,
++    &macdrv_create_metal_device,
++    &macdrv_release_metal_device,
++    &macdrv_view_create_metal_view,
++    &macdrv_view_get_metal_layer,
++    &macdrv_view_release_metal_view,
 +    &my_OnMainThread,
 +    &my_RegQueryValueExA,
 +    &my_RegSetValueExA,
@@ -317,22 +381,57 @@ index 00000000000..4b4a1275b4a
 +    &my_GetSystemMetrics,
 +    &my_SetWindowLongPtrW,
 +};
+diff --git a/dlls/winemac.drv/macdrv.h b/dlls/winemac.drv/macdrv.h
+index 1854d1cd33b..d2627a706b4 100644
+--- a/dlls/winemac.drv/macdrv.h
++++ b/dlls/winemac.drv/macdrv.h
+@@ -254,6 +254,8 @@ extern void macdrv_ime_set_text(HWND hwnd, CFStringRef text, bool complete,
+
+ extern struct macdrv_client_surface *impl_from_client_surface(struct client_surface *client);
+ extern bool macdrv_client_surface_acquire_metal_swapchain(struct macdrv_client_surface *surface);
++extern WineContentView *macdrv_d3dmetal_bind_client_surface(struct client_surface *client);
++extern void macdrv_d3dmetal_release_client_view(WineContentView *view);
+
+ extern struct macdrv_win_data *get_win_data(HWND hwnd);
+ extern void release_win_data(struct macdrv_win_data *data);
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+index 1aeeea80973..eea20c2cb2c 100644
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -1160,16 +1160,17 @@ struct client_surface *macdrv_CreateClientSurface(HWND hwnd, int pixel_format, B
+ {
+     struct macdrv_client_surface *surface;
+
+-    surface = client_surface_create(&macdrv_client_surface_funcs, hwnd, pixel_format, raw);
+-    surface->cocoa_view = macdrv_create_view(cgrect_from_rect(surface->client.monitor_rect));
+-    macdrv_set_view_hidden(surface->cocoa_view, TRUE);
+-
+-    if (surface)
++    if (!(surface = client_surface_create(&macdrv_client_surface_funcs, hwnd, pixel_format, raw))) return NULL;
++    if (!(surface->cocoa_view = macdrv_create_view(cgrect_from_rect(surface->client.monitor_rect))))
+     {
+-        macdrv_client_surface_update(&surface->client);
+-        macdrv_client_surface_present(&surface->client, 0);
++        client_surface_release(&surface->client);
++        return NULL;
+     }
+
++    macdrv_set_view_hidden(surface->cocoa_view, TRUE);
++    macdrv_client_surface_update(&surface->client);
++    macdrv_client_surface_present(&surface->client, 0);
 +
-+DECLSPEC_EXPORT void d3d_present_client_surface(struct d3dmetal_macdrv_view_data *v)
-+{
-+    TRACE("d3d_present_client_surface %p\n", v);
-+    client_surface_present(v->client);
-+}
+     return &surface->client;
+ }
+
 diff --git a/include/wine/gdi_driver.h b/include/wine/gdi_driver.h
-index efc43dbe086..06674d854d3 100644
+index efc43dbe086..523ac6fce1a 100644
 --- a/include/wine/gdi_driver.h
 +++ b/include/wine/gdi_driver.h
-@@ -288,6 +288,8 @@ W32KAPI void client_surface_release( struct client_surface *surface );
+@@ -288,6 +288,7 @@ W32KAPI void client_surface_release( struct client_surface *surface );
  W32KAPI void client_surface_present( struct client_surface *surface );
  W32KAPI void update_client_surfaces( HWND hwnd );
  W32KAPI void detach_client_surfaces( HWND hwnd );
 +W32KAPI void use_window_client_surface( struct client_surface *surface, BOOL use );
-+W32KAPI struct client_surface *get_unused_client_surface( HWND hwnd, int format, BOOL raw );
- 
+
  static inline const char *debugstr_client_surface( struct client_surface *surface )
  {

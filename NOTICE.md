@@ -12,8 +12,9 @@
 
 ## Prebuilt graphics components
 
-- The DXMT modules in `overrides/lib/wine/` come from the official [DXMT 0.81 release](https://github.com/3Shain/dxmt/releases/tag/v0.81), built from [commit `ca4f7fb`](https://github.com/3Shain/dxmt/tree/ca4f7fb1865e8b5bf4e09026ed1763898b2e6709). This includes DXMT's `nvapi64.dll` and `nvngx.dll` compatibility modules. The release archive `dxmt-v0.81.tar.gz` has SHA-256 `476e59eccd974c3dc74510ea8a9d8d923684414ff1a67c3c76d919cc05eccbe3`. See the [DXMT license notice](LICENSES/DXMT-LICENSE.txt) and the [LGPL text](LICENSES/LGPL-2.1.txt).
-- The x86_64 `d3dcompiler_47.dll` contains Microsoft identification strings. Its original distribution package and applicable redistribution terms have yet to be confirmed.
+- The modules in `overrides/dxmt/`, including `nvapi64.dll` and `nvngx.dll`, come from the [DXMT 0.81 release](https://github.com/3Shain/dxmt/releases/tag/v0.81), built from [commit `ca4f7fb`](https://github.com/3Shain/dxmt/tree/ca4f7fb1865e8b5bf4e09026ed1763898b2e6709). The release archive `dxmt-v0.81.tar.gz` has SHA-256 `476e59eccd974c3dc74510ea8a9d8d923684414ff1a67c3c76d919cc05eccbe3`. See the [DXMT license notice](LICENSES/DXMT-LICENSE.txt) and the [LGPL text](LICENSES/LGPL-2.1.txt).
+- The Direct3D 10 and 11 overrides in `overrides/mullion/`, including `nvapi64.dll` and `nvngx.dll`, come from the [Mullion CI build](https://github.com/dttdrv/mullion/actions/runs/48769258877) of [commit `9fa542e`](https://github.com/dttdrv/mullion/tree/9fa542e7f834eba0d1a9f9fa72c0a82cfc7e6deb). See the [LGPL text](LICENSES/LGPL-2.1.txt), the upstream [DXMT LGPL notice](LICENSES/DXMT-LICENSE.txt) and [DXMT MIT notice](LICENSES/DXMT-MIT.txt), and the [LLVM license and notices](LICENSES/Mullion-LLVM.txt) included with the Mullion artifact.
+- The shared `overrides/lib/x86_64-windows/d3dcompiler_47.dll` contains Microsoft identification strings. Its original distribution package and applicable redistribution terms have yet to be confirmed.
 
 ## Runtime dependencies
 

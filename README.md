@@ -4,8 +4,8 @@ A custom Wine runtime for FINAL FANTASY XIV on macOS. This repository manages pi
 
 | Target | Components | Deployment target |
 | --- | --- | --- |
-| x86_64 | WineHQ + Wine patches + DXMT | macOS 13.5 |
-| ARM64EC | WineHQ + Wine patches + FEX + DXMT | Apple Silicon, macOS 27.0 |
+| x86_64 | WineHQ + Wine patches + DXMT or Mullion | macOS 13.5 |
+| ARM64EC | WineHQ + Wine patches + FEX + DXMT or Mullion | Apple Silicon, macOS 27.0 |
 
 ## Sources and patches
 
@@ -17,13 +17,15 @@ A custom Wine runtime for FINAL FANTASY XIV on macOS. This repository manages pi
 
 - The [Wine patches](patches/wine/) are applied in XOM, XTC, then Hadron order. Hadron provides the Wine-side support for FEX's `MAP_JIT`.
 - The [FEX patches](patches/fex/) are applied in athei, selected Hadron, then XTC order. Hadron's rpmalloc patch applies to the nested rpmalloc submodule.
-- The [overrides directory](overrides/) contains [DXMT 0.81](https://github.com/3Shain/dxmt/releases/tag/v0.81) and other graphics components used during packaging. The DXMT libraries require macOS 15.0 or later. See the [third-party notices](NOTICE.md#prebuilt-graphics-components) for their sources and terms.
+- [DXMT](overrides/dxmt/) and [Mullion](overrides/mullion/) each keep their Direct3D 10 and 11 DLLs together with their native `winemetal.so`. [Shared overrides](overrides/lib/) contain the x86_64 `d3dcompiler_47.dll`. Both bundled graphics backends require macOS 15.0 or later. See the [third-party notices](NOTICE.md#prebuilt-graphics-components) for versions and licenses.
 
 ## Build
 
 Both targets require macOS, Xcode tools, and Nix. Set `CSC_NAME` to an available signing identity. ARM64EC also requires CMake, LLVM-MinGW with ARM64EC support, and a provisioning profile that matches the signing identity at `~/XTC_Wine_ARM64_Distribution.provisionprofile`. Place LLVM-MinGW in `temp/llvm-mingw/bin`, add its bin directory to `PATH`, or set `LLVM_MINGW_BIN`.
 
 Run the build commands from the repository root. The build scripts initialize the required source submodules and prepare patched sources as needed.
+
+Both build scripts default to `dxmt`. To use Mullion, pass `mullion` as the first argument (for example, `./scripts/build_arm64ec.sh mullion`). The build installs only the selected backend alongside any shared overrides. The release scripts package the backend already installed in the runtime.
 
 ### x86_64
 
@@ -46,6 +48,8 @@ The ARM64EC build also prepares the FEX source and initializes its nested submod
 Replace `v2026.12.11` with the release version you want to use. Both targets write `ffxiv-wine-{WINE_VERSION}-{ARCH}-{VERSION}.tar.xz` and its `.sha256` file to `Release/`. `WINE_VERSION` is the built runtime's Wine version without the Git revision suffix, and `ARCH` is `ARM64EC` or `x86_64`.
 
 Both builds cache patched Wine sources under `temp/wine-sources/`. The cache key includes the pinned Wine commit and the contents and order of all Wine patches, so a patch change selects a fresh source tree. ARM64EC prepares `temp/fex-src` when that directory is missing. To use a custom source, pass a new output path to `prepare-wine-source.sh` or `prepare-fex-source.sh`, then set `WINE_SOURCE` or `FEX_SOURCE` when building.
+
+The ARM64EC build keeps its Wine and FEX build directories under `temp/` between runs. Switching graphics backends reuses compiled Wine and FEX files and installs and signs the selected runtime.
 
 ### 2026 Steam Controller
 
