@@ -1,0 +1,26 @@
+From 4d25fdbc5bd0e7459cb60895d14e9b9e49b1bceb Mon Sep 17 00:00:00 2001
+From: Feifan He <feifan@codeweavers.com>
+Date: Thu, 26 Feb 2026 08:19:47 +0800
+Subject: [PATCH 14/49] winemac: Respect content scale when drawing fullscreen
+ letterboxing.
+
+---
+ dlls/winemac.drv/cocoa_window.m | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index 08527987052..0a1ca87d4f5 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -2531,6 +2531,11 @@ - (void) setMask:(CGRect)rect
+         shapeLayer.anchorPoint = self.contentView.layer.anchorPoint;
+         shapeLayer.fillColor = CGColorGetConstantColor(kCGColorBlack);
+ 
++        rect.origin.x /= self.contentView.layer.contentsScale;
++        rect.origin.y /= self.contentView.layer.contentsScale;
++        rect.size.width /= self.contentView.layer.contentsScale;
++        rect.size.height /= self.contentView.layer.contentsScale;
++
+         CGMutablePathRef path = CGPathCreateMutable();
+         /* left/right */
+         if (rect.origin.x > 0.0)

@@ -1,16 +1,14 @@
 # XOM Wine patch series
 
-- XOM source: `marzent/winecx` `ff-wine-11.17` at `58d4407e1b9c7248ce52f87e8ad5550f441836fb`.
-- XOM base: WineHQ `wine-11.17` at `36b6a2cf679`.
-- Target base: WineHQ `wine-11.23` at `6a4bd25bb98dd0a840bef4a5ee8e8f4e07f3a987`.
-- Previous port used as the starting point: `PlusoneChiang/winecx` through `be9f4f29d13`, immediately before the three XTC fixes.
+- Source: [marzent/winecx](https://github.com/marzent/winecx/tree/84808b4fcc2dc0c69b777fb74881bbf6889ebef3) `ff-wine-12` at `84808b4fcc2dc0c69b777fb74881bbf6889ebef3`.
+- Base and build target: WineHQ `wine-12.0-rc2` at `a2dbe4e6354dfa797077a08d9674ddd274530a98`.
 
-The 28 numbered patches retain the previous port order. The MSync patch
-increments the WineHQ 11.23 server protocol version from 988 to 989.
-The XOM source range contains 29 commits. The port omits `6494a556d58`
-(`win32u: Avoid setting drawable current if not necessary.`).
+The series includes all 49 commits in upstream order. MSync raises the
+server protocol version from 993 to 994. The macOS bundle and global menu
+both use the name `FINAL FANTASY XIV` for all game regions.
 
-Run `./scripts/prepare-wine-source.sh` to apply this series followed by the XTC and Hadron series to the WineHQ
-submodule revision in the index. The default output is `temp/wine-src`, used
-by both build entry points. Pass a new output path to verify a series without
-replacing an existing source tree. XTC patches are maintained separately.
+Run `./scripts/prepare-wine-source.sh --for-build` from the repository root
+to prepare the cached Wine source used by both architectures. To verify
+the series in a fresh directory, pass a new output path instead.
+The script applies XOM, XTC, then Hadron. XTC retains the fullscreen mask
+coordinate conversion before XOM applies the content scale.

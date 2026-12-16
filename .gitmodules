@@ -1,7 +1,7 @@
 [submodule "winecx"]
 	path = winecx
 	url = https://github.com/marzent/winecx.git
-	branch = ff-wine-11.17
+	branch = ff-wine-12
 [submodule "winehq"]
 	path = winehq
 	url = https://gitlab.winehq.org/wine/wine.git

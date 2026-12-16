@@ -14,8 +14,8 @@ if [ "$#" -gt 1 ]; then
 fi
 
 BASE="$(git -C "$ROOT" rev-parse :winehq)"
-if [ "$BASE" != 6a4bd25bb98dd0a840bef4a5ee8e8f4e07f3a987 ]; then
-    echo "The current Wine patch series targets WineHQ 11.23. Port it to the pinned WineHQ revision before building." >&2
+if [ "$BASE" != a2dbe4e6354dfa797077a08d9674ddd274530a98 ]; then
+    echo "The current Wine patch series targets WineHQ 12.0-rc2. Port it to the pinned WineHQ revision before building." >&2
     exit 1
 fi
 if [ "$(git -C "$SOURCE" rev-parse --show-toplevel 2>/dev/null || true)" != "$SOURCE" ]; then

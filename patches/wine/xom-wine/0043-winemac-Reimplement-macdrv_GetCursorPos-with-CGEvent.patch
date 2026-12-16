@@ -1,0 +1,82 @@
+From 942902079669e92525dbfe22bb7afc1bd9014cb9 Mon Sep 17 00:00:00 2001
+From: Marc-Aurel Zent <mzent@codeweavers.com>
+Date: Sun, 13 Dec 2026 19:41:34 +0100
+Subject: [PATCH 43/49] winemac: Reimplement macdrv_GetCursorPos with CGEvent.
+
+---
+ dlls/winemac.drv/cocoa_app.m    | 17 -----------------
+ dlls/winemac.drv/macdrv_cocoa.h |  1 -
+ dlls/winemac.drv/mouse.c        | 18 +++++++++---------
+ 3 files changed, 9 insertions(+), 27 deletions(-)
+
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index 26e38c32754..5e038dbae16 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -2483,23 +2483,6 @@ void macdrv_set_cursor(CFStringRef name, CFArrayRef frames)
+     }
+ }
+ 
+-/***********************************************************************
+- *              macdrv_get_cursor_position
+- *
+- * Obtains the current cursor position.  Returns zero on failure,
+- * non-zero on success.
+- */
+-int macdrv_get_cursor_position(CGPoint *pos)
+-{
+-    OnMainThread(^{
+-        NSPoint location = [NSEvent mouseLocation];
+-        location = [[WineApplicationController sharedController] flippedMouseLocation:location];
+-        *pos = cgpoint_win_from_mac(NSPointToCGPoint(location));
+-    });
+-
+-    return TRUE;
+-}
+-
+ /***********************************************************************
+  *              macdrv_set_cursor_position
+  *
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index e054a6a2728..00ed56efd86 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -201,7 +201,6 @@ static inline CGPoint cgpoint_win_from_mac(CGPoint point)
+ 
+ /* cursor */
+ extern void macdrv_set_cursor(CFStringRef name, CFArrayRef frames);
+-extern int macdrv_get_cursor_position(CGPoint *pos);
+ extern int macdrv_set_cursor_position(CGPoint pos);
+ extern int macdrv_clip_cursor(CGRect rect);
+ 
+diff --git a/dlls/winemac.drv/mouse.c b/dlls/winemac.drv/mouse.c
+index e35de0fbdaa..83e751cabca 100644
+--- a/dlls/winemac.drv/mouse.c
++++ b/dlls/winemac.drv/mouse.c
+@@ -666,17 +666,17 @@ BOOL macdrv_ClipCursor(const RECT *clip, BOOL reset)
+  */
+ BOOL macdrv_GetCursorPos(LPPOINT pos)
+ {
++    CGEventRef event;
+     CGPoint pt;
+-    BOOL ret;
+ 
+-    ret = macdrv_get_cursor_position(&pt);
+-    if (ret)
+-    {
+-        TRACE("pointer at (%g,%g) server pos %d,%d\n", pt.x, pt.y, pos->x, pos->y);
+-        pos->x = floor(pt.x);
+-        pos->y = floor(pt.y);
+-    }
+-    return ret;
++    if (!(event = CGEventCreate(NULL))) return FALSE;
++    pt = cgpoint_win_from_mac(CGEventGetLocation(event));
++    CFRelease(event);
++
++    TRACE("pointer at (%g,%g) server pos %d,%d\n", pt.x, pt.y, pos->x, pos->y);
++    pos->x = floor(pt.x);
++    pos->y = floor(pt.y);
++    return TRUE;
+ }
+ 
+ 
