@@ -1,0 +1,31 @@
+From 63f742a87c6abf50b308c23ac29f930eeca39df8 Mon Sep 17 00:00:00 2001
+From: Marc-Aurel Zent <mzent@codeweavers.com>
+Date: Wed, 9 Dec 2026 22:28:06 +0100
+Subject: [PATCH 16/49] imm32: Return FALSE in ImeProcessKey for closed IME
+ contexts.
+
+---
+ dlls/imm32/ime.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/imm32/ime.c b/dlls/imm32/ime.c
+index a6663d79722..2cbc7c02031 100644
+--- a/dlls/imm32/ime.c
++++ b/dlls/imm32/ime.c
+@@ -553,14 +553,14 @@ BOOL WINAPI ImeSetActiveContext( HIMC himc, BOOL flag )
+ BOOL WINAPI ImeProcessKey( HIMC himc, UINT vkey, LPARAM lparam, BYTE *state )
+ {
+     INPUTCONTEXT *ctx;
+-    LRESULT ret;
++    BOOL ret;
+ 
+     TRACE( "himc %p, vkey %#x, lparam %#Ix, state %p\n", himc, vkey, lparam, state );
+ 
+     if (!is_ime_hkl( GetKeyboardLayout( 0 ) )) return FALSE;
+ 
+     if (!(ctx = ImmLockIMC( himc ))) return FALSE;
+-    ret = TRUE; /* TODO: should be ctx->fOpen */
++    ret = ctx->fOpen;
+     switch (LOWORD(vkey))
+     {
+         case VK_SHIFT:

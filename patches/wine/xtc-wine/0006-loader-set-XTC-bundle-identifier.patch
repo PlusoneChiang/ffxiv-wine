@@ -1,0 +1,22 @@
+From 7ad694a6543462fdf1eb8f9c8b492293a151fa37 Mon Sep 17 00:00:00 2001
+From: ffxiv-wine <ffxiv-wine@localhost>
+Date: Wed, 16 Dec 2026 14:47:27 +0800
+Subject: [PATCH] loader: Set the XIV The Calamity Wine bundle identifier.
+
+---
+ loader/wine_info.plist.in | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/loader/wine_info.plist.in b/loader/wine_info.plist.in
+index 35414483170..4746d9100d3 100644
+--- a/loader/wine_info.plist.in
++++ b/loader/wine_info.plist.in
+@@ -9,7 +9,7 @@
+     <key>CFBundleExecutable</key>
+     <string>wine</string>
+     <key>CFBundleIdentifier</key>
+-    <string>dezent.XIV-on-Mac.wine</string>
++    <string>com.xivthecalamity.winecx.loader</string>
+     <key>CFBundleInfoDictionaryVersion</key>
+     <string>6.0</string>
+     <key>CFBundleName</key>

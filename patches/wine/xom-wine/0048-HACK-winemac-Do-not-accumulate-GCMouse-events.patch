@@ -1,0 +1,22 @@
+From 18187a608ea7c0ccb5d1c64deb2cb2141c7d308f Mon Sep 17 00:00:00 2001
+From: Marc-Aurel Zent <mzent@codeweavers.com>
+Date: Sun, 13 Dec 2026 20:44:46 +0100
+Subject: [PATCH 48/49] HACK: winemac: Do not accumulate GCMouse events.
+
+---
+ dlls/winemac.drv/cocoa_gcmouse.m | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/dlls/winemac.drv/cocoa_gcmouse.m b/dlls/winemac.drv/cocoa_gcmouse.m
+index 78e2ca4dd07..4a5dee3bbe6 100644
+--- a/dlls/winemac.drv/cocoa_gcmouse.m
++++ b/dlls/winemac.drv/cocoa_gcmouse.m
+@@ -50,7 +50,7 @@ static void configure_mouse(GCMouse *mouse)
+         remainder_y -= raw.data[0].y;
+ 
+         raw.count = 1;
+-        macdrv_send_mouse_input(NULL, 0, 0, 0, 0, NtGetTickCount(), &raw);
++        macdrv_send_mouse_input(NULL, MOUSEEVENTF_MOVE_NOCOALESCE, 0, 0, 0, NtGetTickCount(), &raw);
+     }];
+ 
+     [configured_mice addObject:mouse];

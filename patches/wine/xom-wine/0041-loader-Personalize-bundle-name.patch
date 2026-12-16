@@ -1,0 +1,22 @@
+From 97a4c1c991d4e74ff28f87cbb05d7c89b14a163d Mon Sep 17 00:00:00 2001
+From: Marc-Aurel Zent <mzent@codeweavers.com>
+Date: Sat, 12 Dec 2026 17:35:21 +0100
+Subject: [PATCH 41/49] loader: Personalize bundle name.
+
+---
+ loader/wine_info.plist.in | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/loader/wine_info.plist.in b/loader/wine_info.plist.in
+index 8aae6788771..35414483170 100644
+--- a/loader/wine_info.plist.in
++++ b/loader/wine_info.plist.in
+@@ -13,7 +13,7 @@
+     <key>CFBundleInfoDictionaryVersion</key>
+     <string>6.0</string>
+     <key>CFBundleName</key>
+-    <string>Wine</string>
++    <string>FINAL FANTASY XIV</string>
+     <key>CFBundlePackageType</key>
+     <string>APPL</string>
+     <key>CFBundleShortVersionString</key>

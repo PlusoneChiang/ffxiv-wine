@@ -11,17 +11,17 @@ A custom Wine runtime for FINAL FANTASY XIV on macOS. This repository manages pi
 
 | Submodule | Version and purpose |
 | --- | --- |
-| [winehq](https://gitlab.winehq.org/wine/wine) | `wine-11.23`, the Wine source used for builds. |
-| [winecx](https://github.com/marzent/winecx/tree/ff-wine-11.17) | `ff-wine-11.17`, the reference for XIV on Mac (XOM) patches. |
+| [winehq](https://gitlab.winehq.org/wine/wine) | `wine-12.0-rc2`, the Wine source used for builds. |
+| [winecx](https://github.com/marzent/winecx/tree/ff-wine-12) | `ff-wine-12`, the reference for XIV on Mac (XOM) patches. |
 | [fex](https://github.com/FEX-Emu/FEX/releases/tag/FEX-2612.1) | `FEX-2612.1`, the FEX source used for ARM64EC builds. |
 
-- The [Wine patches](patches/wine/) are applied in XOM, XTC, then Hadron order. Hadron provides the Wine-side support for FEX's `MAP_JIT`.
-- The [FEX patches](patches/fex/) are applied in athei, selected Hadron, then XTC order. Hadron's rpmalloc patch applies to the nested rpmalloc submodule.
+- **Wine** builds from the official WineHQ source for both architectures. The build applies [XIV on Mac (XOM) patches ported from winecx](patches/wine/xom-wine/), [this project's fixes (XTC)](patches/wine/xtc-wine/), and [selected Hadron patches](patches/wine/hadron-wine/), in that order. Hadron provides Wine-side support for FEX's `MAP_JIT` allocations.
+- **FEX** builds from the official FEX source for ARM64EC. The build applies [athei's macOS patches](patches/fex/athei-fex/), [selected Hadron patches](patches/fex/hadron-fex/), and [this project's fixes (XTC)](patches/fex/xtc-fex/), in that order. Hadron's rpmalloc patch applies separately to the nested rpmalloc submodule.
 - [DXMT](overrides/dxmt/) and [Mullion](overrides/mullion/) each keep their Direct3D 10 and 11 DLLs together with their native `winemetal.so`. [Shared overrides](overrides/lib/) contain the x86_64 `d3dcompiler_47.dll`. Both bundled graphics backends require macOS 15.0 or later. See the [third-party notices](NOTICE.md#prebuilt-graphics-components) for versions and licenses.
 
 ## Build
 
-Both targets require macOS, Xcode tools, and Nix. Set `CSC_NAME` to an available signing identity. ARM64EC also requires CMake, LLVM-MinGW with ARM64EC support, and a provisioning profile that matches the signing identity at `~/XTC_Wine_ARM64_Distribution.provisionprofile`. Place LLVM-MinGW in `temp/llvm-mingw/bin`, add its bin directory to `PATH`, or set `LLVM_MINGW_BIN`.
+Both targets require macOS, Xcode tools, and Nix. Set `CSC_NAME` to an available signing identity. ARM64EC also requires CMake, LLVM-MinGW with ARM64EC support, and a provisioning profile matching the signing identity and bundle ID `com.xivthecalamity.winecx.loader` at `~/XTC_Wine_ARM64_Distribution.provisionprofile`. Place LLVM-MinGW in `temp/llvm-mingw/bin`, add its bin directory to `PATH`, or set `LLVM_MINGW_BIN`.
 
 Run the build commands from the repository root. The build scripts initialize the required source submodules and prepare patched sources as needed.
 

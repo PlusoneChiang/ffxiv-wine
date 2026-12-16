@@ -1,9 +1,8 @@
-From 550edaee577c2ecf81c9ec6391ca5d070020e2a3 Mon Sep 17 00:00:00 2001
+From feb48261c30c35d8f440eb706b20040b2767afa5 Mon Sep 17 00:00:00 2001
 From: marzent <marc_aurel@me.com>
 Date: Wed, 20 Apr 2022 00:16:19 +0200
-Subject: [PATCH 03/28] implement unix pid maps in winedbg
+Subject: [PATCH 03/49] implement unix pid maps in winedbg
 
-(cherry picked from commit c8d09f1284404e569b243c38f86fec1ea529a23f)
 ---
  programs/winedbg/dbg.y      |   3 +-
  programs/winedbg/debug.l    |   1 +

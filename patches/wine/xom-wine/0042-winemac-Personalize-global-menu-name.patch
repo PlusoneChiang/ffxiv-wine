@@ -1,0 +1,22 @@
+From 802ccb9634362325a96363bed97d56bc8c4089dc Mon Sep 17 00:00:00 2001
+From: Marc-Aurel Zent <mzent@codeweavers.com>
+Date: Sat, 12 Dec 2026 17:35:49 +0100
+Subject: [PATCH 42/49] winemac: Personalize global menu name.
+
+---
+ dlls/winemac.drv/winemac.rc | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/dlls/winemac.drv/winemac.rc b/dlls/winemac.drv/winemac.rc
+index b77b2c53535..bb23d84d700 100644
+--- a/dlls/winemac.drv/winemac.rc
++++ b/dlls/winemac.drv/winemac.rc
+@@ -28,7 +28,7 @@ LANGUAGE LANG_ENGLISH, SUBLANG_DEFAULT
+ 
+ STRINGTABLE
+ {
+-    STRING_MENU_WINE                        "Wine"
++    STRING_MENU_WINE                        "FINAL FANTASY XIV"
+     STRING_MENU_ITEM_HIDE_APPNAME           "Hide %@"
+     STRING_MENU_ITEM_HIDE                   "Hide"
+     STRING_MENU_ITEM_HIDE_OTHERS            "Hide Others"
