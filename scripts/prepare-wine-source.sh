@@ -1,5 +1,5 @@
 #!/bin/bash
-# Create a Wine source tree with the reviewed XOM, XTC and Hadron patch series.
+# Create a Wine source tree with the reviewed XOM, Hadron and XTC patch series.
 set -euo pipefail
 export LC_ALL=C
 
@@ -14,8 +14,8 @@ if [ "$#" -gt 1 ]; then
 fi
 
 BASE="$(git -C "$ROOT" rev-parse :winehq)"
-if [ "$BASE" != a2dbe4e6354dfa797077a08d9674ddd274530a98 ]; then
-    echo "The current Wine patch series targets WineHQ 12.0-rc2. Port it to the pinned WineHQ revision before building." >&2
+if [ "$BASE" != c8cb72863a2413b76c292ed9f2bd79cfcd1ecb32 ]; then
+    echo "The current Wine patch series targets WineHQ 12.0-rc3. Port it to the pinned WineHQ revision before building." >&2
     exit 1
 fi
 if [ "$(git -C "$SOURCE" rev-parse --show-toplevel 2>/dev/null || true)" != "$SOURCE" ]; then
@@ -25,10 +25,10 @@ XOM_PATCHES=("$PATCH_DIR/xom-wine"/*.patch)
 XTC_PATCHES=("$PATCH_DIR/xtc-wine"/*.patch)
 HADRON_PATCHES=("$PATCH_DIR/hadron-wine"/*.patch)
 if [ ! -f "${XOM_PATCHES[0]}" ] || [ ! -f "${XTC_PATCHES[0]}" ] || [ ! -f "${HADRON_PATCHES[0]}" ]; then
-    echo "The XOM, XTC and Hadron Wine patch series are required." >&2
+    echo "The XOM, Hadron and XTC Wine patch series are required." >&2
     exit 1
 fi
-PATCHES=("${XOM_PATCHES[@]}" "${XTC_PATCHES[@]}" "${HADRON_PATCHES[@]}")
+PATCHES=("${XOM_PATCHES[@]}" "${HADRON_PATCHES[@]}" "${XTC_PATCHES[@]}")
 
 source_fingerprint() {
     {
@@ -65,8 +65,8 @@ if [ "${1:-}" = --for-build ]; then
 fi
 trap - EXIT
 if [ "${1:-}" = --for-build ]; then
-    printf 'Prepared WineHQ with XOM, XTC and Hadron patches in %s\n' "$OUTPUT" >&2
+    printf 'Prepared WineHQ with XOM, Hadron and XTC patches in %s\n' "$OUTPUT" >&2
     printf '%s\n' "$OUTPUT"
 else
-    printf 'Prepared WineHQ with XOM, XTC and Hadron patches in %s\n' "$OUTPUT"
+    printf 'Prepared WineHQ with XOM, Hadron and XTC patches in %s\n' "$OUTPUT"
 fi

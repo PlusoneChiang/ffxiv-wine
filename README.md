@@ -11,11 +11,11 @@ A custom Wine runtime for FINAL FANTASY XIV on macOS. This repository manages pi
 
 | Submodule | Version and purpose |
 | --- | --- |
-| [winehq](https://gitlab.winehq.org/wine/wine) | `wine-12.0-rc2`, the Wine source used for builds. |
+| [winehq](https://gitlab.winehq.org/wine/wine) | `wine-12.0-rc3`, the Wine source used for builds. |
 | [winecx](https://github.com/marzent/winecx/tree/ff-wine-12) | `ff-wine-12`, the reference for XIV on Mac (XOM) patches. |
 | [fex](https://github.com/FEX-Emu/FEX/releases/tag/FEX-2612.1) | `FEX-2612.1`, the FEX source used for ARM64EC builds. |
 
-- **Wine** builds from the official WineHQ source for both architectures. The build applies [XIV on Mac (XOM) patches ported from winecx](patches/wine/xom-wine/), [this project's fixes (XTC)](patches/wine/xtc-wine/), and [selected Hadron patches](patches/wine/hadron-wine/), in that order. Hadron provides Wine-side support for FEX's `MAP_JIT` allocations.
+- **Wine** builds from the official WineHQ source for both architectures. The build applies [XIV on Mac (XOM) patches ported from winecx](patches/wine/xom-wine/), [selected Hadron patches](patches/wine/hadron-wine/), and [this project's fixes (XTC)](patches/wine/xtc-wine/), in that order. Hadron provides Wine-side support for FEX's `MAP_JIT` allocations.
 - **FEX** builds from the official FEX source for ARM64EC. The build applies [athei's macOS patches](patches/fex/athei-fex/), [selected Hadron patches](patches/fex/hadron-fex/), and [this project's fixes (XTC)](patches/fex/xtc-fex/), in that order. Hadron's rpmalloc patch applies separately to the nested rpmalloc submodule.
 - [DXMT](overrides/dxmt/) and [Mullion](overrides/mullion/) each keep their Direct3D 10 and 11 DLLs together with their native `winemetal.so`. [Shared overrides](overrides/lib/) contain the x86_64 `d3dcompiler_47.dll`. Both bundled graphics backends require macOS 15.0 or later. See the [third-party notices](NOTICE.md#prebuilt-graphics-components) for versions and licenses.
 

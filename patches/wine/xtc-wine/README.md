@@ -1,6 +1,6 @@
 # XTC Wine patch series
 
-This series is applied after the XOM series on WineHQ `wine-12.0-rc2`.
+This series is applied after the XOM and Hadron series on WineHQ `wine-12.0-rc3`.
 The first three patches preserve the order and authorship of the XTC fixes
 from `PlusoneChiang/winecx`. The fourth backports a fix from `athei/wine`.
 The fifth restores the local DXMT and Mullion changes previously carried
@@ -15,5 +15,5 @@ in Wine 11.23's XOM patch 0013.
 | `2e6c08336bd` | Return native Cocoa Metal views for DXMT and Mullion and retain the client surface for the lifetime of the Metal view. |
 | Local XTC 0006 | Set the Wine loader bundle identifier to `com.xivthecalamity.winecx.loader`. |
 
-Run `./scripts/prepare-wine-source.sh` from the repository root to apply the XOM, XTC, and Hadron
+Run `./scripts/prepare-wine-source.sh` from the repository root to apply the XOM, Hadron, and XTC
 series in order. The resulting source defaults to `temp/wine-src`.
