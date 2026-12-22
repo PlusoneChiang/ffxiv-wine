@@ -1,0 +1,58 @@
+From 5dd15204367e96ba07b303539f8623e4bf0f6d3c Mon Sep 17 00:00:00 2001
+From: ffxiv-wine <ffxiv-wine@localhost>
+Date: Tue, 22 Dec 2026 12:36:12 +0800
+Subject: [PATCH] ARM64EC: Report runtime features and disk cache mappings
+ through FEX logging
+
+---
+ Source/Windows/ARM64EC/Module.cpp      | 9 ++++++++-
+ Source/Windows/Common/ImageTracker.cpp | 2 ++
+ 2 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 5377ab60b..63fbd6cc6 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -12,6 +12,7 @@ $end_info$
+ #include <FEXCore/Core/SignalDelegator.h>
+ #include <FEXCore/Core/Context.h>
+ #include <FEXCore/Core/CoreState.h>
++#include <FEXCore/Core/DiskCache.h>
+ #include <FEXCore/Core/DiskCacheFileMapper.h>
+ #include <FEXCore/Debug/InternalThreadState.h>
+ #include <FEXCore/HLE/SyscallHandler.h>
+@@ -1008,7 +1009,8 @@ NTSTATUS ProcessInit() {
+   if (FEX::Windows::UnixLib::Available()) {
+     FEXCore::DiskCache::SetFileMapper(FEX::Windows::UnixLib::MapFile);
+   }
+-  if (FEX::Windows::UnixLib::JITWriteProtectSupported()) {
++  const bool JITWriteProtect = FEX::Windows::UnixLib::JITWriteProtectSupported();
++  if (JITWriteProtect) {
+     FEX::Windows::Allocator::EnableJITWriteProtect();
+   }
+ 
+@@ -1016,6 +1018,11 @@ NTSTATUS ProcessInit() {
+     auto HostFeatures =
+       FEX::Windows::CPUFeatures::FetchHostFeatures(IsWine, FEXCore::HostFeatures::HostTypeEnum::Arm64ec, FEX::Windows::UnixLib::GetPID());
+     HostFeatures.SupportsHardwareTSO = FEX::Windows::HardwareTSO::Init();
++    FEX_CONFIG_OPT(DiskCache, DISKCACHE);
++    LogMan::Msg::IFmt("FEX ARM64EC: UnixLib={} JITWriteProtect={} HardwareTSO={} PerThread={} LSE={} RCPC={} FlagM={} DiskCache={} Format={}",
++                       FEX::Windows::UnixLib::Available(), JITWriteProtect, HostFeatures.SupportsHardwareTSO, FEX::Windows::HardwareTSO::PerThread(),
++                       bool(HostFeatures.SupportsAtomics), bool(HostFeatures.SupportsRCPC), bool(HostFeatures.SupportsFlagM), bool(DiskCache()),
++                       FEXCore::DiskCache::GetFormatVersion());
+     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
+     CTX->SetCPUIDHostFeatures(FEX::Windows::FetchCPUIDFeatureRegisters());
+   }
+diff --git a/Source/Windows/Common/ImageTracker.cpp b/Source/Windows/Common/ImageTracker.cpp
+index d01d86668..27bda74a5 100644
+--- a/Source/Windows/Common/ImageTracker.cpp
++++ b/Source/Windows/Common/ImageTracker.cpp
+@@ -269,6 +269,8 @@ void ImageTracker::LoadAOTImages(MappedImageInfo& ImageInfo) {
+       if (NT_SUCCESS(NtMapViewOfSectionEx(*SectionHandle, NtCurrentProcess(), &LoadAddress, nullptr, &MappedSize, MEM_RESERVE | MEM_TOP_DOWN,
+                                           PAGE_EXECUTE_READ, &AddrReqParam, 1))) {
+ 
++        LogMan::Msg::IFmt("FEX cache mapping: base={} size={:#x} min={} max={}", LoadAddress, MappedSize,
++                           AddrReq.LowestStartingAddress, AddrReq.HighestEndingAddress);
+         auto CacheSpan = std::span {static_cast<std::byte*>(LoadAddress), MappedSize};
+         auto MappedCache = CTX.GetCodeCache().LoadCache(CacheSpan, ImageInfo.Info, ImageInfo.SectionInfo.FileStartVA);
+         if (MappedCache) {

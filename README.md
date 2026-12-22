@@ -51,6 +51,19 @@ Both builds cache patched Wine sources under `temp/wine-sources/`. The cache key
 
 The ARM64EC build keeps its Wine and FEX build directories under `temp/` between runs. Switching graphics backends reuses compiled Wine and FEX files and installs and signs the selected runtime.
 
+### ARM64EC diagnostics
+
+Set `FEX_SILENTLOG=0` on the process that launches the ARM64EC runtime. The `FEX ARM64EC` startup line reports UnixLib availability, JIT write protection support, hardware and per-thread TSO, CPU features (LSE, RCPC, FlagM), and the disk cache setting and format. The default FEX configuration keeps logging off.
+
+For a short diagnostic run, launch a Windows x86-64 executable and capture stderr.
+
+```sh
+FEX_SILENTLOG=0 WINEDEBUG=+virtual ./wine/arm64ec/bin/wine /path/to/program.exe 2>arm64ec.log
+grep -E 'FEX ARM64EC|FEX cache mapping|Loaded cache|Failed to load cache|MAP_JIT|falling back to RWX' arm64ec.log
+```
+
+`FEX cache mapping` shows the mapped address and size alongside the requested inclusive bounds. Check `Loaded cache` for successful loading. A cache format number alone only identifies the format. The Wine virtual memory trace is verbose and may contain addresses and file paths. Keep it local and disable it after testing.
+
 ### 2026 Steam Controller
 
 Both runtimes use SDL3 through sdl2-compat. To check whether Wine sees the controller, run `./wine/x86_64/bin/wine control joy.cpl` or `./wine/arm64ec/bin/wine control joy.cpl` for your build. If macOS detects the controller but Wine doesn't, check Input Monitoring for the app that launches Wine under System Settings > Privacy & Security.
