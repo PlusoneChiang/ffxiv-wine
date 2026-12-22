@@ -47,7 +47,7 @@ The ARM64EC build also prepares the FEX source and initializes its nested submod
 
 Replace `v2026.12.11` with the release version you want to use. Both targets write `ffxiv-wine-{WINE_VERSION}-{ARCH}-{VERSION}.tar.xz` and its `.sha256` file to `Release/`. `WINE_VERSION` is the built runtime's Wine version without the Git revision suffix, and `ARCH` is `ARM64EC` or `x86_64`.
 
-Both builds cache patched Wine sources under `temp/wine-sources/`. The cache key includes the pinned Wine commit and the contents and order of all Wine patches, so a patch change selects a fresh source tree. ARM64EC prepares `temp/fex-src` when that directory is missing. To use a custom source, pass a new output path to `prepare-wine-source.sh` or `prepare-fex-source.sh`, then set `WINE_SOURCE` or `FEX_SOURCE` when building.
+Both builds cache patched Wine sources under `temp/wine-sources/`. The cache key includes the pinned Wine commit and the contents and order of all Wine patches, so a patch change selects a fresh source tree. ARM64EC also caches FEX under `temp/fex-sources/` using the pinned FEX commit and the ordered athei, Hadron, XTC, and rpmalloc patches. Changing the FEX source path reconfigures both CMake builds. To use a custom source, pass a new output path to `prepare-wine-source.sh` or `prepare-fex-source.sh`, then set `WINE_SOURCE` or `FEX_SOURCE` when building.
 
 The ARM64EC build keeps its Wine and FEX build directories under `temp/` between runs. Switching graphics backends reuses compiled Wine and FEX files and installs and signs the selected runtime.
 
