@@ -62,9 +62,7 @@ FEX_SILENTLOG=0 WINEDEBUG=+virtual ./wine/arm64ec/bin/wine /path/to/program.exe 
 grep -E 'FEX ARM64EC|FEX cache mapping|Loaded cache|Failed to load cache|MAP_JIT|falling back to RWX' arm64ec.log
 ```
 
-`FEX cache mapping` shows the mapped address and size alongside the requested inclusive bounds. Check `Loaded cache` for successful loading. A cache format number alone only identifies the format. A `mapped … as MAP_JIT` trace confirms a successful Wine mapping. `JITWriteProtect=true` only indicates support. If initial allocation fails, look for `failed to map` and FEX's `falling back to RWX`. Pages converted to ordinary mappings use Wine's W^X handling if they need both write and execute permissions again.
-
-The Wine virtual memory trace is verbose and may contain addresses and file paths. Keep it local and disable it after testing.
+`FEX cache mapping` shows the mapped address and size alongside the requested inclusive bounds. Check `Loaded cache` for successful loading. A cache format number alone only identifies the format. The Wine virtual memory trace is verbose and may contain addresses and file paths. Keep it local and disable it after testing.
 
 ### 2026 Steam Controller
 

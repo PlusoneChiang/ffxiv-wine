@@ -14,8 +14,7 @@ in Wine 11.23's XOM patch 0013.
 | [`42a108cc805`](https://github.com/athei/wine/commit/42a108cc8059b193edbc2698fdb998ce97813b22) | Disable AppKit AutoFill for Wine input contexts by default. |
 | `2e6c08336bd` | Return native Cocoa Metal views for DXMT and Mullion and retain the client surface for the lifetime of the Metal view. |
 | Local XTC 0006 | Set the Wine loader bundle identifier to `com.xivthecalamity.winecx.loader`. |
-| Local XTC 0007 | Apply the Rosetta workaround from XOM 0009 after cross-process writes, using actual bytes written and current page protections. |
-| Local XTC 0008 | Handle MAP_JIT allocation failures, preserve live mappings during protection changes, and use Wine's W^X handling for pages converted to ordinary mappings. |
+| Local XTC 0009 | Use an explicit release store in `ntdll`'s `spin_unlock()` on ARM64EC so XOM 0020 publishes futex queue updates without relying on hardware TSO. |
 
 Run `./scripts/prepare-wine-source.sh` from the repository root to apply the XOM, Hadron, and XTC
 series in order. The resulting source defaults to `temp/wine-src`.
