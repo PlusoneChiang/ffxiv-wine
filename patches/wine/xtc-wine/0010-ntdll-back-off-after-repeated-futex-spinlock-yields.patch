@@ -1,0 +1,42 @@
+From: ffxiv-wine <ffxiv-wine@localhost>
+Date: Sat, 26 Dec 2026 19:58:00 +0800
+Subject: [PATCH] ntdll: Back off after repeated futex spinlock yields.
+
+Keep the XOM spin phase and acquire/release ordering. After 16 yields,
+request non-alertable sleeps from 50 us up to 1 ms between retries.
+
+---
+diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -857,7 +857,8 @@
+ 
+ static void spin_lock( LONG *lock )
+ {
+-    unsigned int i;
++    unsigned int i, delay_us = 50;
++    LARGE_INTEGER timeout;
+ 
+     if (!InterlockedCompareExchangeAcquire( lock, -1, 0 ))
+         return;
+@@ -869,9 +870,19 @@
+             return;
+     }
+ 
++    for (i = 0; i < 16; i++)
++    {
++        NtYieldExecution();
++        if (!ReadNoFence( lock ) && !InterlockedCompareExchangeAcquire( lock, -1, 0 ))
++            return;
++    }
++
++    /* A yield may return immediately. Give the lock owner time to run. */
+     for (;;)
+     {
+-        NtYieldExecution();
++        timeout.QuadPart = -10LL * delay_us; /* Relative time in 100 ns units. */
++        NtDelayExecution( FALSE, &timeout );
++        delay_us = min( delay_us * 2, 1000 );
+         if (!ReadNoFence( lock ) && !InterlockedCompareExchangeAcquire( lock, -1, 0 ))
+             return;
+     }

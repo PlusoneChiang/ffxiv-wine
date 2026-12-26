@@ -14,7 +14,8 @@ in Wine 11.23's XOM patch 0013.
 | [`42a108cc805`](https://github.com/athei/wine/commit/42a108cc8059b193edbc2698fdb998ce97813b22) | Disable AppKit AutoFill for Wine input contexts by default. |
 | `2e6c08336bd` | Return native Cocoa Metal views for DXMT and Mullion and retain the client surface for the lifetime of the Metal view. |
 | Local XTC 0006 | Set the Wine loader bundle identifier to `com.xivthecalamity.winecx.loader`. |
-| Local XTC 0009 | Use an explicit release store in `ntdll`'s `spin_unlock()` on ARM64EC so XOM 0020 publishes futex queue updates without relying on hardware TSO. |
+| Local XTC 0009 (POC 3) | Use Wine’s existing compiler atomics for ARM64EC acquire, release and relaxed accesses in `winnt.h`. Keep the x86 and x86_64 paths unchanged. |
+| Local XTC 0010 (RC2 H, RC3 I) | Keep XOM 0017’s 64 spins and XOM 0020’s acquire/release ordering. After 16 yields, back off with non-alertable sleeps from 50 µs to 1 ms. |
 
 Run `./scripts/prepare-wine-source.sh` from the repository root to apply the XOM, Hadron, and XTC
 series in order. The resulting source defaults to `temp/wine-src`.
