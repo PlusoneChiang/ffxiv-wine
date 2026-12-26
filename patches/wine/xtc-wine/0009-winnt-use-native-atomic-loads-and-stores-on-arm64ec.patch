@@ -1,0 +1,22 @@
+From: ffxiv-wine <ffxiv-wine@localhost>
+Date: Fri, 25 Dec 2026 00:04:48 +0800
+Subject: [PATCH] winnt: Use native atomic loads and stores on ARM64EC.
+
+ARM64EC defines __x86_64__ for compatibility but executes ARM instructions.
+Use the compiler atomics so acquire loads and release stores do not rely
+on x86 memory ordering when native code runs outside hardware TSO.
+
+---
+ include/winnt.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/include/winnt.h b/include/winnt.h
+index 624a87be8fa..662685c7d4a 100644
+--- a/include/winnt.h
++++ b/include/winnt.h
+@@ -8954,4 +8954,4 @@
+-#if defined(__x86_64__) || defined(__i386__)
++#if (defined(__x86_64__) && !defined(__arm64ec__)) || defined(__i386__)
+ /* On x86, Support old GCC with either no or buggy (GCC BZ#81316) __atomic_* support */
+ #define __WINE_ATOMIC_LOAD_ACQUIRE(ptr, ret) do { C_ASSERT(sizeof(*(ptr)) <= sizeof(void *)); *(ret) = *(ptr); __asm__ __volatile__( "" ::: "memory" ); } while (0)
+ #define __WINE_ATOMIC_LOAD_RELAXED(ptr, ret) do { C_ASSERT(sizeof(*(ptr)) <= sizeof(void *)); *(ret) = *(ptr); } while (0)

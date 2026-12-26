@@ -1,0 +1,85 @@
+From d1586ed0e7b69ff1a55296fb31e6c7199154a0d0 Mon Sep 17 00:00:00 2001
+From: Marc-Aurel Zent <mzent@codeweavers.com>
+Date: Sun, 13 Dec 2026 19:58:20 +0100
+Subject: [PATCH 44/49] winemac: Remove the mouse confinement availability
+ check.
+
+NSWindow has supported setMouseConfinementRect: since macOS 10.13. Wine now requires macOS 10.15, so select the clipping handler based on UseConfinementCursorClipping alone.
+---
+ dlls/winemac.drv/cocoa_app.m            |  2 +-
+ dlls/winemac.drv/cocoa_cursorclipping.h |  3 ---
+ dlls/winemac.drv/cocoa_cursorclipping.m | 22 +++++++---------------
+ 3 files changed, 8 insertions(+), 19 deletions(-)
+
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index 5e038dbae16..eab6c73ae76 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -1178,7 +1178,7 @@ - (void) updateWindowsForCursorClipping
+     - (BOOL) startClippingCursor:(CGRect)rect
+     {
+         if (!clipCursorHandler) {
+-            if (use_confinement_cursor_clipping && [WineConfinementClipCursorHandler isAvailable])
++            if (use_confinement_cursor_clipping)
+                 clipCursorHandler = [[WineConfinementClipCursorHandler alloc] init];
+             else
+                 clipCursorHandler = [[WineEventTapClipCursorHandler alloc] init];
+diff --git a/dlls/winemac.drv/cocoa_cursorclipping.h b/dlls/winemac.drv/cocoa_cursorclipping.h
+index 8912714f14a..6d476acd8f9 100644
+--- a/dlls/winemac.drv/cocoa_cursorclipping.h
++++ b/dlls/winemac.drv/cocoa_cursorclipping.h
+@@ -67,7 +67,4 @@ @interface WineConfinementClipCursorHandler : NSObject <WineClipCursorHandler>
+     NSInteger clippingWindowNumber;
+ }
+ 
+-    /* Returns true if the API in use by this handler is available. */
+-    + (BOOL) isAvailable;
+-
+ @end
+diff --git a/dlls/winemac.drv/cocoa_cursorclipping.m b/dlls/winemac.drv/cocoa_cursorclipping.m
+index 1d7ac4575c4..06e9d4aa796 100644
+--- a/dlls/winemac.drv/cocoa_cursorclipping.m
++++ b/dlls/winemac.drv/cocoa_cursorclipping.m
+@@ -40,7 +40,7 @@
+  * but is generally far simpler. It is described and implemented in
+  * the WineConfinementClipCursorHandler class.
+  *
+- * On macOS 10.13+, WineConfinementClipCursorHandler is the default.
++ * WineConfinementClipCursorHandler is the default.
+  * The Mac driver registry key UseConfinementCursorClipping can be set
+  * to "n" to use the event tap implementation.
+  */
+@@ -392,15 +392,12 @@ - (void) setRetinaMode:(BOOL)mode
+ /* Clipping via mouse confinement rects:
+  *
+  * The undocumented -[NSWindow setMouseConfinementRect:] method is almost
+- * perfect for our needs. It has two main drawbacks compared to the CGEventTap
+- * approach:
+- * 1. It requires macOS 10.13+
+- * 2. A mouse confinement rect is tied to a region of a particular window. If
+- *    an app calls ClipCursor with a rect that is outside the bounds of a
+- *    window, the best we can do is intersect that rect with the window's bounds
+- *    and clip to the result. If no windows are visible in the app, we can't do
+- *    any clipping. Switching between windows in the same app while clipping is
+- *    active is likewise impossible.
++ * perfect for our needs. Its main drawback compared to the CGEventTap approach
++ * is that a mouse confinement rect is tied to a particular window. If an app
++ * calls ClipCursor with a rect outside the window's bounds, the best we can do
++ * is intersect that rect with the window's bounds and clip to the result. If no
++ * windows are visible in the app, we can't do any clipping. Switching between
++ * windows in the same app while clipping is active is likewise impossible.
+  *
+  * But it has two major benefits:
+  * 1. The code is far simpler.
+@@ -429,11 +426,6 @@ @implementation WineConfinementClipCursorHandler
+ 
+ @synthesize clippingCursor, cursorClipRect;
+ 
+-    + (BOOL) isAvailable
+-    {
+-        return [NSWindow instancesRespondToSelector:@selector(setMouseConfinementRect:)];
+-    }
+-
+     /* Returns the region of the given rect that intersects with the given
+      * window. The rect should be in screen coordinates. The result will be in
+      * window-relative coordinates.

@@ -16,5 +16,8 @@ from 59 to 60, before the XTC patch raises it to 61. The rpmalloc patch
 is still applied to the nested checkout at
 `ed227446afce6ff505b312bae1e10a3daaeeea39`.
 
-Run `./scripts/prepare-fex-source.sh` to prepare the source. The default
-output is `temp/fex-src`.
+ARM64EC builds prepare FEX automatically in `temp/fex-sources/`, keyed by
+the pinned FEX commit and the ordered athei, Hadron, XTC, and rpmalloc patches.
+Run `./scripts/prepare-fex-source.sh` to prepare a separate tree in
+`temp/fex-src`, or pass a new output path. Set `FEX_SOURCE` to build from
+a custom prepared tree.

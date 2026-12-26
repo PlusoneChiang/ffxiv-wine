@@ -1,0 +1,106 @@
+From a7758af4e4a443d1902181809a976d8ce74fae6b Mon Sep 17 00:00:00 2001
+From: Elvin Hayatov <AlvinHV@proton.me>
+Date: Thu, 23 Jul 2026 21:39:30 +0400
+Subject: [PATCH 46/49] winemac: Replace hidden cursor with transparent cursor.
+
+Native cursor hiding can make mouse movement block frame presentation until the display refresh interval, even when the game disables vertical synchronization. Cursor Location Assistance can trigger the same behavior.
+
+Use a transparent NSCursor for Windows hidden-cursor requests and restore it when AppKit resets the current cursor. Disable Cursor Location Assistance only while a hidden or custom Windows cursor is active, following the approach used by Apple's Game Porting Toolkit guidance.
+---
+ dlls/winemac.drv/cocoa_app.h |  1 -
+ dlls/winemac.drv/cocoa_app.m | 45 ++++++++++++++++++++++--------------
+ 2 files changed, 28 insertions(+), 18 deletions(-)
+
+diff --git a/dlls/winemac.drv/cocoa_app.h b/dlls/winemac.drv/cocoa_app.h
+index c92e5527090..a8b8565bbcf 100644
+--- a/dlls/winemac.drv/cocoa_app.h
++++ b/dlls/winemac.drv/cocoa_app.h
+@@ -82,7 +82,6 @@ @interface WineApplicationController : NSObject <NSApplicationDelegate>
+     NSTimer*    cursorTimer;
+     NSCursor*   cursor;
+     BOOL        cursorIsCurrent;
+-    BOOL        cursorHidden;
+     BOOL        clientWantsCursorHidden;
+ 
+     NSTimeInterval lastSetCursorPositionTime;
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index b9a0b88ddb9..ce538ffe2dc 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -74,6 +74,21 @@ - (BOOL)activateFromApplication:(NSRunningApplication *)application
+ }
+ 
+ 
++static NSCursor* WineTransparentCursor(void)
++{
++    static NSCursor* transparentCursor;
++    static dispatch_once_t once;
++
++    dispatch_once(&once, ^{
++        NSImage* image = [[NSImage alloc] initWithSize:NSMakeSize(1, 1)];
++        transparentCursor = [[NSCursor alloc] initWithImage:image hotSpot:NSZeroPoint];
++        [image release];
++    });
++
++    return transparentCursor;
++}
++
++
+ @implementation WineApplication
+ 
+ @synthesize wineController;
+@@ -908,22 +923,18 @@ - (void) updateCursor:(BOOL)force
+     {
+         if (force || lastTargetWindow)
+         {
+-            if (clientWantsCursorHidden && !cursorHidden)
+-            {
+-                [NSCursor hide];
+-                cursorHidden = TRUE;
+-            }
++            NSCursor* desiredCursor = clientWantsCursorHidden ? WineTransparentCursor() : cursor;
++            BOOL cursorWasReset = desiredCursor && [NSCursor currentCursor] != desiredCursor;
+ 
+-            if (!cursorIsCurrent)
++            if (force || !cursorIsCurrent || cursorWasReset)
+             {
+-                [cursor set];
++                [desiredCursor set];
+                 cursorIsCurrent = TRUE;
+-            }
+ 
+-            if (!clientWantsCursorHidden && cursorHidden)
+-            {
+-                [NSCursor unhide];
+-                cursorHidden = FALSE;
++                if (clientWantsCursorHidden || [cursorFrames count])
++                    NSApp.presentationOptions |= NSApplicationPresentationDisableCursorLocationAssistance;
++                else
++                    NSApp.presentationOptions &= ~NSApplicationPresentationDisableCursorLocationAssistance;
+             }
+         }
+         else
+@@ -932,11 +943,7 @@ - (void) updateCursor:(BOOL)force
+             {
+                 [[NSCursor arrowCursor] set];
+                 cursorIsCurrent = FALSE;
+-            }
+-            if (cursorHidden)
+-            {
+-                [NSCursor unhide];
+-                cursorHidden = FALSE;
++                NSApp.presentationOptions &= ~NSApplicationPresentationDisableCursorLocationAssistance;
+             }
+         }
+     }
+@@ -2231,6 +2238,10 @@ - (void)applicationDidBecomeActive:(NSNotification *)notification
+         // movement deltas are invalidated.  Make sure the next mouse move event
+         // starts over from an absolute baseline.
+         forceNextMouseMoveAbsolute = TRUE;
++
++        // macOS may restore its cursor while another application is active.
++        // Reapply the cursor requested by the Windows application on activation.
++        [self updateCursor:TRUE];
+     }
+ 
+     - (void)applicationDidResignActive:(NSNotification *)notification

@@ -10,7 +10,6 @@ set -euo pipefail
 PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEFAULT_BUILD_DIR="$PROJECT_ROOT/temp/wine-arm64ec"
 BUILD_DIR="${WINE_ARM64EC_BUILD_DIR:-$DEFAULT_BUILD_DIR}"
-FEX_SOURCE="${FEX_SOURCE:-$PROJECT_ROOT/temp/fex-src}"
 FEX_BUILD_DIR="$PROJECT_ROOT/temp/fex"
 INSTALL_DIR="$PROJECT_ROOT/wine/arm64ec"
 ENTITLEMENTS_PATH="$PROJECT_ROOT/scripts/entitlements.wine-arm64.plist"
@@ -48,9 +47,8 @@ if [ ! -x "$WINE_SOURCE/configure" ]; then
     exit 1
 fi
 WINE_SOURCE="$(cd "$WINE_SOURCE" && pwd)"
-if [ "$FEX_SOURCE" = "$PROJECT_ROOT/temp/fex-src" ] &&
-    [ ! -e "$FEX_SOURCE" ] && [ ! -L "$FEX_SOURCE" ]; then
-    "$PROJECT_ROOT/scripts/prepare-fex-source.sh"
+if [ -z "${FEX_SOURCE:-}" ]; then
+    FEX_SOURCE="$("$PROJECT_ROOT/scripts/prepare-fex-source.sh" --for-build)"
 fi
 if [ ! -f "$FEX_SOURCE/CMakeLists.txt" ] ||
     [ ! -f "$FEX_SOURCE/Source/Windows/UnixLib/CMakeLists.txt" ] ||

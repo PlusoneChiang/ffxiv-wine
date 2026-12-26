@@ -1,0 +1,22 @@
+From ccf146c5fc4071a85956ee8593dfe538235bf019 Mon Sep 17 00:00:00 2001
+From: Marc-Aurel Zent <mzent@codeweavers.com>
+Date: Wed, 25 Nov 2026 23:57:09 +0100
+Subject: [PATCH 13/49] winemac: Do not flip the fullscreen letterbox layer
+ again.
+
+---
+ dlls/winemac.drv/cocoa_window.m | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index b29b057d59e..08527987052 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -2528,7 +2528,6 @@ - (void) setMask:(CGRect)rect
+         CAShapeLayer *shapeLayer = [CAShapeLayer layer];
+         shapeLayer.bounds = self.contentView.layer.bounds;
+         shapeLayer.position = self.contentView.layer.position;
+-        shapeLayer.geometryFlipped = self.contentView.layer.geometryFlipped;
+         shapeLayer.anchorPoint = self.contentView.layer.anchorPoint;
+         shapeLayer.fillColor = CGColorGetConstantColor(kCGColorBlack);
+ 
