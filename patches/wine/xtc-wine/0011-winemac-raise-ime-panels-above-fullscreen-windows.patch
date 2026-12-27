@@ -1,0 +1,138 @@
+From: ffxiv-wine <ffxiv-wine@localhost>
+Date: Sun, 27 Dec 2026 15:00:00 +0800
+Subject: [PATCH] winemac: Raise IME candidate panels above fullscreen windows.
+
+Keep the fullscreen window above the menu bar. While composing, raise
+matching ViewBridge panels above the key window and restore their level
+when dismissed or when the composition loses focus.
+
+---
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -369,6 +369,83 @@
+ @end
+ 
+ 
++/* AppKit can show a remote IME panel below a fullscreen Wine window.
++ * Track only panels we raised, without keeping dismissed panels alive. */
++static const NSInteger ime_panel_level = 20;
++static NSTimer *ime_panel_timer;
++static NSMapTable *ime_panel_levels;
++static NSInteger ime_owner_number;
++
++static BOOL ime_remote_panel(NSWindow *panel)
++{
++    return [panel isVisible] && ![panel isKeyWindow] && ![panel parentWindow] &&
++           [NSStringFromClass([panel class]) isEqualToString:@"NSPanel.ViewBridge.rendezvous"] &&
++           [NSStringFromClass([[panel contentView] class]) isEqualToString:@"NSRemoteView"];
++}
++
++static void ime_restore_panel(NSWindow *panel)
++{
++    NSInteger raised = [[ime_panel_levels objectForKey:panel] integerValue];
++    [ime_panel_levels removeObjectForKey:panel];
++    if ([panel level] == raised) [panel setLevel:ime_panel_level];
++}
++
++static void ime_stop_panels(NSWindow *owner)
++{
++    if (!ime_panel_timer || (owner && [owner windowNumber] != ime_owner_number)) return;
++    [ime_panel_timer invalidate];
++    ime_panel_timer = nil;
++    for (NSWindow *panel in [[ime_panel_levels keyEnumerator] allObjects]) ime_restore_panel(panel);
++    [ime_panel_levels release];
++    ime_panel_levels = nil;
++}
++
++static void ime_refresh_panels(void)
++{
++    WineWindow *owner = (WineWindow *)[NSApp keyWindow];
++    if (![NSApp isActive] || ![owner isKindOfClass:[WineWindow class]] ||
++        [owner windowNumber] != ime_owner_number || ![owner isFullscreen] ||
++        ![[owner contentView] hasMarkedText])
++    {
++        ime_stop_panels(nil);
++        return;
++    }
++
++    NSInteger target = [owner level] + 1;
++    for (NSWindow *panel in [[ime_panel_levels keyEnumerator] allObjects])
++        if (!ime_remote_panel(panel) || [[ime_panel_levels objectForKey:panel] integerValue] != target)
++            ime_restore_panel(panel);
++
++    if ([owner level] <= ime_panel_level) return;
++    for (NSWindow *panel in [NSApp windows])
++    {
++        if ([panel level] != ime_panel_level || !ime_remote_panel(panel)) continue;
++        [ime_panel_levels setObject:@(target) forKey:panel];
++        [panel setLevel:target];
++    }
++}
++
++static void ime_update_panels(WineWindow *owner)
++{
++    if (![owner isKeyWindow] || ![owner isFullscreen] || ![[owner contentView] hasMarkedText])
++    {
++        ime_stop_panels(owner);
++        return;
++    }
++    if (ime_panel_timer && [owner windowNumber] != ime_owner_number) ime_stop_panels(nil);
++    if (!ime_panel_timer)
++    {
++        /* The panel may appear between keystrokes, well after composition starts. */
++        ime_owner_number = [owner windowNumber];
++        ime_panel_levels = [[NSMapTable weakToStrongObjectsMapTable] retain];
++        ime_panel_timer = [NSTimer timerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *unused) {
++            ime_refresh_panels();
++        }];
++        [[NSRunLoop mainRunLoop] addTimer:ime_panel_timer forMode:NSRunLoopCommonModes];
++    }
++    ime_refresh_panels();
++}
++
+ @implementation WineContentView
+ 
+ @synthesize everHadGLContext = _everHadGLContext;
+@@ -674,6 +751,7 @@
+ 
+     - (void) clearMarkedText
+     {
++        ime_stop_panels([self window]);
+         [markedText deleteCharactersInRange:NSMakeRange(0, [markedText length])];
+         markedTextSelection = NSMakeRange(0, 0);
+         [[self inputContext] discardMarkedText];
+@@ -763,6 +841,7 @@
+                                 [window ime_update]);
+ 
+             [[self inputContext] invalidateCharacterCoordinates];
++            ime_update_panels(window);
+         }
+     }
+ 
+@@ -1775,6 +1854,7 @@
+             WineApplicationController* controller = [WineApplicationController sharedController];
+ 
+             fullscreen = nowFullscreen;
++            if (!fullscreen) ime_stop_panels(self);
+             if ([self isVisible] && [self isOnActiveSpace])
+                 [controller updateFullscreenWindows];
+ 
+@@ -2798,6 +2878,8 @@
+     {
+         TRACE("win %p/%p\n", self.hwnd, self);
+ 
++        ime_stop_panels(self);
++
+         if (causing_becomeKeyWindow) return;
+ 
+         macdrv_window_lost_focus(hwnd);
+@@ -2873,6 +2955,8 @@
+     - (void) windowWillClose:(NSNotification*)notification
+     {
+         TRACE("win %p/%p\n", self.hwnd, self);
++
++        ime_stop_panels(self);
+ 
+         if (fakingClose) return;
+         if (latentParentWindow)

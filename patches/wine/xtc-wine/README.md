@@ -16,6 +16,7 @@ in Wine 11.23's XOM patch 0013.
 | Local XTC 0006 | Set the Wine loader bundle identifier to `com.xivthecalamity.winecx.loader`. |
 | Local XTC 0009 (POC 3) | Use Wine’s existing compiler atomics for ARM64EC acquire, release and relaxed accesses in `winnt.h`. Keep the x86 and x86_64 paths unchanged. |
 | Local XTC 0010 (RC2 H, RC3 I) | Keep XOM 0017’s 64 spins and XOM 0020’s acquire/release ordering. After 16 yields, back off with non-alertable sleeps from 50 µs to 1 ms. |
+| Local XTC 0011 | Raise matching macOS IME candidate panels above the active fullscreen window during composition without lowering the game window. |
 
 Run `./scripts/prepare-wine-source.sh` from the repository root to apply the XOM, Hadron, and XTC
 series in order. The resulting source defaults to `temp/wine-src`.
